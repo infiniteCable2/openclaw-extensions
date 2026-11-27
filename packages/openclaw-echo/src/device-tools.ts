@@ -34,6 +34,7 @@ const maxResultBytes = 64 * 1024;
 export type EchoToolContext = OpenClawPluginToolContext<2> & {
   runId?: string;
   isPrivateRequesterProfile?: (profileId: string) => boolean;
+  isPrivateSourceDevice?: (deviceId: string) => boolean;
 };
 
 const tools = {
@@ -41,13 +42,13 @@ const tools = {
     name: "echo_status",
     label: "Echo status",
     description:
-      "Read an assigned Echo's status, inventory, privacy, local alarms and timers, audio, Bluetooth, radio, weather or Show notifications. Use a device ID from device_inventory.",
+      "Read an assigned Echo's status, inventory, privacy, local alarms and timers, audio, Bluetooth, radio, weather or Show notifications. Use a device ID from device_inventory. Alarms and timers can default to the verified source Echo.",
   },
   control: {
     name: "echo_control",
     label: "Echo control",
     description:
-      "Control local alarms, timers, audio transport, Bluetooth, radio and built-in Show views or plain-text notifications. Use a device ID from device_inventory. Read status before selecting an alarm, timer, radio station or Bluetooth output. Pairing a phone and choosing an audio output are separate. Alarm times use the Echo's time zone.",
+      "Control local alarms, timers, audio transport, Bluetooth, radio and built-in Show views or plain-text notifications. Use a device ID from device_inventory. Alarms and timers can default to the verified source Echo. Read status before selecting an existing alarm, timer, radio station or Bluetooth output. Pairing a phone and choosing an audio output are separate. Alarm times use the Echo's time zone.",
   },
   observe: {
     name: "echo_capture",
@@ -169,12 +170,21 @@ export function registerEchoTools(api: OpenClawPluginApi) {
               }
               const command = operations[action.action].command;
               const requestTimeout = permission === "observe" ? 15_000 : timeoutMs;
-              const authorize = () =>
-                authorizeEchoCommand(api, context, action.device, permission, command);
+              const authorize = (deviceId: string) => {
+                const binding = authorizeEchoCommand(api, context, deviceId, permission, command);
+                if (action.device === undefined && !context.isPrivateSourceDevice?.(binding.nodeId)) {
+                  throw new Error("The verified source device changed during this request");
+                }
+                return binding;
+              };
               let selected: EchoBinding;
               try {
                 signal?.throwIfAborted();
-                selected = authorize();
+                const deviceId = action.device ?? resolveSourceEcho(api, context);
+                if (!deviceId) {
+                  return jsonResult(deny("DEVICE_REQUIRED", "Choose an Echo from device_inventory."));
+                }
+                selected = authorize(deviceId);
               } catch (error) {
                 if (signal?.aborted) {
                   throw error;
@@ -192,7 +202,7 @@ export function registerEchoTools(api: OpenClawPluginApi) {
                   .digest("hex");
                 const isCurrent = () => {
                   try {
-                    return !signal?.aborted && authorize().nodeId === selected.nodeId;
+                    return !signal?.aborted && authorize(selected.id).nodeId === selected.nodeId;
                   } catch {
                     return false;
                   }
@@ -227,7 +237,7 @@ export function registerEchoTools(api: OpenClawPluginApi) {
                 if (action.action === "capture_audio" || action.action === "capture_photo") {
                   return await saveEchoCapture(
                     api,
-                    action.device,
+                    selected.id,
                     decodeEchoCapture(action.action, payload, action.args.durationSeconds),
                     isCurrent,
                   );
@@ -239,7 +249,7 @@ export function registerEchoTools(api: OpenClawPluginApi) {
                 ) {
                   throw new Error("Invalid or oversized Echo result payload");
                 }
-                return jsonResult({ ok: true, device: action.device, result: payload });
+                return jsonResult({ ok: true, device: selected.id, result: payload });
               } catch (error) {
                 if (signal?.aborted) {
                   throw error;
@@ -258,6 +268,13 @@ export function registerEchoTools(api: OpenClawPluginApi) {
       { name, optional: true },
     );
   }
+}
+
+function resolveSourceEcho(api: OpenClawPluginApi, context: EchoToolContext): string | undefined {
+  const matches = context.isPrivateSourceDevice;
+  if (!matches) return undefined;
+  context.assertInvocationCurrent();
+  return [...readState(api).bindings.values()].find(({ nodeId }) => matches(nodeId))?.id;
 }
 
 function authorizeEchoCommand(

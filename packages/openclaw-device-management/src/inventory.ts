@@ -9,6 +9,7 @@ import {
 export type InventoryContext = Parameters<typeof matchesDeviceBinding>[0] & {
   agentId?: string;
   backgroundRun?: unknown;
+  isPrivateSourceDevice?: (deviceId: string) => boolean;
 };
 export type IsToolCallable = (provider: string, tool: string) => boolean;
 export type InventoryNode = {
@@ -194,6 +195,9 @@ export function projectInventoryDevice(params: {
     siteId: device.siteId,
     room: device.room,
     provider: device.provider,
+    ...(grants?.size && scopeMatches && context.isPrivateSourceDevice?.(binding.nodeId) && {
+      sourceDevice: true,
+    }),
     capabilities: details.filter(({ available }) => available).map(({ id }) => id),
     tools: Object.fromEntries(roles.filter(([role]) => visibleRoles.has(role))),
     permissions: [

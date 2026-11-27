@@ -19,10 +19,12 @@ vi.mock("openclaw/plugin-sdk/tool-results", () => ({
 }));
 
 const pairedId = "a".repeat(64);
+const secondPairedId = "b".repeat(64);
 const fixtureTool = "instance\u001fresult";
 const agentId = "example_agent";
 const profileId = "example_profile";
 const deviceId = "example_speaker";
+const secondDeviceId = "example_other_speaker";
 const sessionKey = "agent:example_agent:fixture-session";
 type ToolFactory = {
   create: (
@@ -69,6 +71,10 @@ function fixture() {
       },
     },
   };
+  const devices = config.plugins.entries.echo.config.devices;
+  devices.push({ ...devices[0], id: secondDeviceId, nodeId: secondPairedId });
+  const registry = config.plugins.entries["device-management"].config.devices;
+  registry.push({ ...registry[0], id: secondDeviceId, name: "Other example speaker" });
   const factories = new Map<string, ToolFactory>();
   const nativeInvoke = vi.fn<OpenClawPluginNodeInvokePolicyContext["invokeNode"]>(async () => ({
     ok: true,
@@ -165,6 +171,20 @@ describe("managed Echo node tools", () => {
       timeoutMs: 5000,
     });
     expect(f.rpc.mock.calls[0][0].idempotencyKey).toEqual(f.rpc.mock.calls[1][0].idempotencyKey);
+  });
+
+  it("routes local clock actions to the verified source and preserves an explicit target", async () => {
+    const f = fixture();
+    const input = { action: "timer_start", durationSeconds: 10 };
+    const tool = f.tool("echo_control", { isPrivateSourceDevice: (id) => id === pairedId })!;
+    expect((await tool.execute("source", input)).details).toMatchObject({ device: deviceId });
+    expect((await tool.execute("explicit", { ...input, device: secondDeviceId })).details).toMatchObject({
+      device: secondDeviceId,
+    });
+    expect(f.rpc.mock.calls.map(([request]) => request.nodeId)).toEqual([pairedId, secondPairedId]);
+    const noSource = f.tool("echo_control")!;
+    expect((await noSource.execute("unattributed", input)).details).toMatchObject({ code: "DEVICE_REQUIRED" });
+    expect(f.rpc).toHaveBeenCalledTimes(2);
   });
 
   it("denies the raw node.invoke path even for a connected, declared device", async () => {

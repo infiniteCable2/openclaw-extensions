@@ -188,9 +188,17 @@ export function readEchoBindings(config: unknown): Map<string, EchoBinding> {
   return result;
 }
 
+function acceptsSourceDevice(action: EchoAction): boolean {
+  return action.startsWith("alarm_") || action.startsWith("timer_");
+}
+
 function schemaForAction(action: EchoAction) {
   return Type.Object(
-    { device, action: Type.Literal(action), ...operations[action].args },
+    {
+      device: acceptsSourceDevice(action) ? Type.Optional(device) : device,
+      action: Type.Literal(action),
+      ...operations[action].args,
+    },
     { additionalProperties: false },
   );
 }
@@ -206,7 +214,7 @@ export function echoToolParameters(allowed: readonly EchoAction[]) {
   }
   return Type.Object(
     {
-      device,
+      device: allowed.some(acceptsSourceDevice) ? Type.Optional(device) : device,
       action: Type.Union(allowed.map((action) => Type.Literal(action))),
       ...Object.fromEntries(
         [...properties].map(([key, schemas]) => {
@@ -237,7 +245,7 @@ export function parseEchoAction(raw: unknown) {
     device,
     action: _action,
     ...args
-  }: { device: string; action: EchoAction } & Record<string, unknown> = raw;
+  }: { device?: string; action: EchoAction } & Record<string, unknown> = raw;
   if (typeof args.date === "string") {
     const parsed = new Date(`${args.date}T00:00:00.000Z`);
     if (

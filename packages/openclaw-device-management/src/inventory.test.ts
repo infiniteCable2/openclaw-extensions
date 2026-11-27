@@ -78,6 +78,16 @@ describe("effective device inventory", () => {
     expect(projectInventoryDevice(revoked)).not.toHaveProperty("commands");
   });
 
+  it("marks a matching private source without turning it into a device grant", () => {
+    const fromThisDevice = { ...context, isPrivateSourceDevice: (id: string) => id === "node" };
+    expect(projectInventoryDevice({ ...params, context: fromThisDevice }).sourceDevice).toBe(true);
+    expect(projectInventoryDevice(params)).not.toHaveProperty("sourceDevice");
+    const otherProfile = { ...fromThisDevice, isPrivateRequesterProfile: () => false };
+    expect(projectInventoryDevice({ ...params, context: otherProfile })).not.toHaveProperty("sourceDevice");
+    const unassigned = { ...fromThisDevice, agentId: "unassigned" };
+    expect(projectInventoryDevice({ ...params, context: unassigned })).not.toHaveProperty("sourceDevice");
+  });
+
   it("distinguishes node reachability, native commands and turn tools without exposing unavailable commands", () => {
     const noTool = { ...params, isToolCallable: () => false };
     const cases = [
