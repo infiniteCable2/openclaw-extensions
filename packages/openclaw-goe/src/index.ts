@@ -113,8 +113,11 @@ const failureMessages = {
   device_not_assigned: "That charger is unavailable for this assistant. Check device_inventory.",
   device_assignment_invalid:
     "The charger assignment is incomplete or ambiguous. Each charger on a shared node needs its own approved device key.",
-  device_private_turn_required: "Read the charger during an active private assistant voice turn.",
+  device_private_turn_required:
+    "The current conversation is not authorized to use this charger through its paired node.",
   device_offline: "The assigned node is offline. The charger could not be contacted.",
+  device_node_not_ready:
+    "The assigned node is temporarily not ready. Its tool catalog may still be loading or its connection may be renewing. The charger was not contacted.",
   device_command_unavailable:
     "The assigned node is online but its charger status command is unavailable. The charger was not contacted. Check the network feature, saved Wi-Fi and location permission in Element.",
   device_dispatch_failed: "The gateway could not hand off or complete the charger read.",
@@ -122,7 +125,8 @@ const failureMessages = {
     "The gateway handed off the read and could not confirm an Android result.",
   device_read_timeout: "The charger read expired before a status was returned.",
   device_android_permission_required:
-    "Android rejected the read. Check the local charger approval for the current Wi-Fi and keep the assistant visible.",
+    "Android requires a permission or local Wi-Fi approval for this request. Check the Wallbox settings in Element.",
+  device_android_access_denied: "Element rejected the request or revoked access to its result.",
   device_android_wifi_unavailable:
     "Element needs an active Wi-Fi connection outside a VPN to read the charger.",
   device_android_wifi_not_approved: "Approve the current Wi-Fi once in Element's Wallbox settings.",
@@ -169,8 +173,11 @@ type FailureCode = keyof typeof failureMessages;
 function failure(code: FailureCode) {
   const nodeReachability = code === "device_offline"
     ? "offline"
-    : code === "device_command_unavailable" || code === "device_history_command_unavailable" ||
-      code === "device_stop_unavailable" || code.startsWith("device_android_")
+    : code === "device_node_not_ready" ||
+      code === "device_command_unavailable" ||
+      code === "device_history_command_unavailable" ||
+      code === "device_stop_unavailable" ||
+      code.startsWith("device_android_")
       ? "online"
       : undefined;
   const deviceReachability =
@@ -205,7 +212,7 @@ const androidFailures = new Map<string, FailureCode>([
   ["GO_E_INVALID_RESPONSE", "device_android_invalid_response"],
   ["GO_E_IDENTITY_MISMATCH", "device_android_identity_mismatch"],
   ["GO_E_HISTORY_UNAVAILABLE", "device_history_unavailable"],
-  ["NOT_AUTHORIZED", "device_android_permission_required"],
+  ["NOT_AUTHORIZED", "device_android_access_denied"],
   ["NOT_AVAILABLE", "device_android_read_failed"],
   ["EXECUTION_FAILED", "device_android_read_failed"],
   ["INVALID_PARAMS", "device_android_invalid_request"],
@@ -218,11 +225,12 @@ function gatewayFailure(error: unknown): FailureCode {
   const nodeCode = record(details?.nodeError)?.code;
   const detailCode = details?.code;
   const message = outer?.message;
-  // This Core reports its Matrix run rejection with a fixed message.
+  // Older gateways used the established message without structured provenance.
   if (
     (outer?.gatewayCode === "FORBIDDEN" &&
-      (message ===
-        "Matrix node invoke requires a current admitted agent run for this room and node" ||
+      ((detailCode === "NOT_AUTHORIZED" && details?.nodeCommandDispatched === false) ||
+        message ===
+          "Matrix node invoke requires a current admitted agent run for this room and node" ||
         message === "Matrix node invoke authority closed")) ||
     message === "trusted agent runtime identity required for this gateway call" ||
     message === "trusted operational run instance required for this gateway call"
@@ -234,6 +242,9 @@ function gatewayFailure(error: unknown): FailureCode {
   }
   if (nodeCode === "NOT_CONNECTED" || detailCode === "NOT_CONNECTED") {
     return "device_offline";
+  }
+  if (outer?.gatewayCode === "UNAVAILABLE" && nodeCode === "NODE_NOT_READY") {
+    return "device_node_not_ready";
   }
   if (outer?.gatewayCode === "UNAVAILABLE" && details?.nodeCommandDispatched === true) {
     // Handing a request to transport does not prove receipt by the phone.
@@ -250,7 +261,9 @@ function stopFailure(error: unknown): FailureCode {
   if (code === "GO_E_STOP_DECLINED" || code === "GO_E_CONFIRMATION_EXPIRED")
     return "device_stop_declined";
   const failureCode = gatewayFailure(error);
-  return failureCode === "device_private_turn_required" || failureCode === "device_offline"
+  return failureCode === "device_private_turn_required" ||
+    failureCode === "device_offline" ||
+    failureCode === "device_node_not_ready"
     ? failureCode
     : "device_stop_unconfirmed";
 }

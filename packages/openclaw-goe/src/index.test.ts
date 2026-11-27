@@ -532,6 +532,16 @@ describe("managed go-e charger", () => {
     f.list.mockResolvedValue({
       nodes: [{ nodeId, connected: true, invocableCommands: [v2Command, stopCommand] }],
     });
+    gateway.call.mockRejectedValueOnce({
+      gatewayCode: "UNAVAILABLE",
+      details: { nodeError: { code: "NODE_NOT_READY" }, nodeCommandDispatched: true },
+    });
+    expect((await tool.execute("renewing", { device: chargerId })).details).toMatchObject({
+      error: { code: "device_node_not_ready" },
+      nodeReachability: "online",
+      deviceReachability: "unknown",
+    });
+    expect(gateway.call).toHaveBeenCalledTimes(1);
     gateway.call.mockResolvedValue({ payload: { deviceKey: f.secondKey, stopState: "stopped" } });
     expect((await tool.execute("wrong-key", { device: chargerId })).details).toMatchObject({
       error: { code: "device_stop_unconfirmed" },
@@ -862,12 +872,26 @@ describe("managed go-e charger", () => {
       "device_private_turn_required",
     ],
     [
+      {
+        gatewayCode: "FORBIDDEN",
+        details: { code: "NOT_AUTHORIZED", nodeCommandDispatched: false },
+      },
+      "device_private_turn_required",
+    ],
+    [
       { details: { code: "ROUTE_CHANGED", nodeCommandDispatched: false } },
       "device_dispatch_failed",
     ],
     [
       { details: { nodeError: { code: "NOT_CONNECTED" }, nodeCommandDispatched: false } },
       "device_offline",
+    ],
+    [
+      {
+        gatewayCode: "UNAVAILABLE",
+        details: { nodeError: { code: "NODE_NOT_READY" }, nodeCommandDispatched: true },
+      },
+      "device_node_not_ready",
     ],
     [
       { details: { nodeError: { code: "TIMEOUT" }, nodeCommandDispatched: true } },
@@ -886,7 +910,7 @@ describe("managed go-e charger", () => {
         gatewayCode: "UNAVAILABLE",
         details: { nodeError: { code: "NOT_AUTHORIZED" }, nodeCommandDispatched: true },
       },
-      "device_android_permission_required",
+      "device_android_access_denied",
     ],
     [
       {
