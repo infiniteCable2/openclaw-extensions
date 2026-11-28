@@ -5,6 +5,7 @@ const FRAME_BYTES = 640; // 20 ms, mono PCM16 at 16 kHz.
 const METADATA_BYTES = 32; // APM4: probability, gain, then bounded numeric control observations.
 const RESPONSE_BYTES = FRAME_BYTES + METADATA_BYTES;
 const MAX_PENDING_FRAMES = 100; // Bound latency and child-process input memory to 2 s.
+const MAX_OPENING_SAMPLES = 8 * 16_000;
 const RESPONSE_TIMEOUT_MS = 2_000;
 const READY_BYTES = Buffer.from("APM4");
 
@@ -58,6 +59,7 @@ export type LiveSpeechFrame = {
 
 export type LiveSpeechProcessor = {
   connect(): Promise<void>;
+  beginOpeningAudio(sampleCount: number): void;
   send(audio: Buffer): void;
   drain(): Promise<void>;
   discardPartialInput(): void;
@@ -79,6 +81,7 @@ export function createLiveSpeechProcessor(params: {
   let incoming = Buffer.alloc(0);
   let outgoing = Buffer.alloc(0);
   let pending = 0;
+  let openingFramesRemaining = 0;
   const originalFrames: Array<{ originalRms: number; originalPeak: number; sentAt: number }> = [];
   let responseTimer: NodeJS.Timeout | undefined;
   let partialTimer: NodeJS.Timeout | undefined;
@@ -135,6 +138,32 @@ export function createLiveSpeechProcessor(params: {
     );
     responseTimer.unref?.();
   };
+  const pump = () => {
+    while (pending < MAX_PENDING_FRAMES && outgoing.byteLength >= FRAME_BYTES && !closed) {
+      const frame = outgoing.subarray(0, FRAME_BYTES);
+      outgoing = outgoing.subarray(FRAME_BYTES);
+      pending += 1;
+      let squares = 0;
+      let peak = 0;
+      for (let offset = 0; offset < FRAME_BYTES; offset += 2) {
+        const sample = frame.readInt16LE(offset) / 32_768;
+        squares += sample * sample;
+        peak = Math.max(peak, Math.abs(sample));
+      }
+      originalFrames.push({
+        originalRms: Math.sqrt(squares / (FRAME_BYTES / 2)),
+        originalPeak: peak,
+        sentAt: performance.now(),
+      });
+      if (pending === 1) armResponseDeadline();
+      try {
+        child?.stdin.write(frame);
+      } catch {
+        reject(new Error("Live speech processor input pipe failed"));
+        return;
+      }
+    }
+  };
   return {
     async connect() {
       if (closed || child) throw new Error("Live speech processor cannot reconnect");
@@ -185,6 +214,7 @@ export function createLiveSpeechProcessor(params: {
           const control = readControl(incoming);
           incoming = incoming.subarray(RESPONSE_BYTES);
           pending -= 1;
+          openingFramesRemaining = Math.max(0, openingFramesRemaining - 1);
           const original = originalFrames.shift();
           armResponseDeadline();
           if (!original) {
@@ -216,6 +246,7 @@ export function createLiveSpeechProcessor(params: {
             reject(new Error("Live speech processor frame handler failed"));
             return;
           }
+          pump();
           if (pending === 0) {
             draining?.resolve();
             draining = undefined;
@@ -226,55 +257,49 @@ export function createLiveSpeechProcessor(params: {
       child.stderr.on("data", () => undefined);
       await readyPromise;
     },
+    beginOpeningAudio(sampleCount) {
+      if (
+        !connected ||
+        closed ||
+        pending !== 0 ||
+        outgoing.length !== 0 ||
+        !Number.isSafeInteger(sampleCount) ||
+        sampleCount < 0 ||
+        sampleCount > MAX_OPENING_SAMPLES
+      ) {
+        throw new Error("Live speech processor requires a fresh, bounded opening input");
+      }
+      openingFramesRemaining = Math.ceil((sampleCount * 2) / FRAME_BYTES);
+    },
     send(audio) {
       if (!connected || closed || audio.byteLength === 0) return;
       if (draining) throw new Error("Live speech processor input is still draining");
-      if (audio.byteLength > FRAME_BYTES * (MAX_PENDING_FRAMES + 1) - outgoing.byteLength) {
+      // Opening can stage its bounded prefix in-process. The child still receives at
+      // most the normal number of outstanding frames and uses the normal deadline.
+      const capacity = FRAME_BYTES * (MAX_PENDING_FRAMES + openingFramesRemaining - pending);
+      if (outgoing.byteLength + audio.byteLength >= capacity + FRAME_BYTES) {
         reject(new Error("Live speech processor input backlog exceeded"));
         return;
       }
       outgoing = outgoing.byteLength ? Buffer.concat([outgoing, audio]) : Buffer.from(audio);
-      while (outgoing.byteLength >= FRAME_BYTES && !closed) {
-        if (pending >= MAX_PENDING_FRAMES) {
-          reject(new Error("Live speech processor exceeded its latency budget"));
-          return;
-        }
-        const frame = outgoing.subarray(0, FRAME_BYTES);
-        outgoing = outgoing.subarray(FRAME_BYTES);
-        pending += 1;
-        let squares = 0;
-        let peak = 0;
-        for (let offset = 0; offset < FRAME_BYTES; offset += 2) {
-          const sample = frame.readInt16LE(offset) / 32_768;
-          squares += sample * sample;
-          peak = Math.max(peak, Math.abs(sample));
-        }
-        originalFrames.push({
-          originalRms: Math.sqrt(squares / (FRAME_BYTES / 2)),
-          originalPeak: peak,
-          sentAt: performance.now(),
-        });
-        if (pending === 1) armResponseDeadline();
-        try {
-          child?.stdin.write(frame);
-        } catch {
-          reject(new Error("Live speech processor input pipe failed"));
-          return;
-        }
-      }
+      pump();
       if (partialTimer) clearTimeout(partialTimer);
       partialTimer = undefined;
-      if (!closed && outgoing.byteLength > 0) {
+      if (!closed && outgoing.byteLength % FRAME_BYTES !== 0) {
         partialTimer = setTimeout(() => {
           partialTimer = undefined;
-          outgoing = Buffer.alloc(0);
+          if (openingFramesRemaining > 0) {
+            reject(new Error("Live speech processor opening audio has a truncated frame"));
+            return;
+          }
+          outgoing = outgoing.subarray(0, outgoing.byteLength - (outgoing.byteLength % FRAME_BYTES));
         }, RESPONSE_TIMEOUT_MS);
         partialTimer.unref?.();
       }
     },
     drain() {
       if (!connected || closed) throw new Error("Live speech processor is not active");
-      if (outgoing.byteLength > 0) {
+      if (outgoing.byteLength % FRAME_BYTES !== 0) {
         throw new Error("Local media input boundary requires complete real audio frames");
       }
       if (draining) return draining.promise;
@@ -290,6 +315,7 @@ export function createLiveSpeechProcessor(params: {
     },
     discardPartialInput() {
       outgoing = Buffer.alloc(0);
+      openingFramesRemaining = 0;
       if (partialTimer) clearTimeout(partialTimer);
       partialTimer = undefined;
     },

@@ -63,13 +63,17 @@ type RealtimeTranscriptionSessionCreateRequest = Parameters<
 type RealtimeTranscriptionSession = ReturnType<
   RealtimeTranscriptionProviderPlugin["createSession"]
 >;
+type LocalRealtimeTranscriptionSession = RealtimeTranscriptionSession & {
+  beginOpeningAudio(liveStartSample: number): void;
+};
 type InputBoundaryObservation = { activity: "none" | "observed" };
 type ProcessingState = Parameters<
   NonNullable<RealtimeTranscriptionSessionCreateRequest["onProcessing"]>
 >[0]["state"];
-type LocalRealtimeTranscriptionProvider = RealtimeTranscriptionProviderPlugin & {
+type LocalRealtimeTranscriptionProvider = Omit<RealtimeTranscriptionProviderPlugin, "createSession"> & {
   readonly transcriptGranularity: "utterance";
   readonly supportsClientInputEnd: true;
+  createSession(request: RealtimeTranscriptionSessionCreateRequest): LocalRealtimeTranscriptionSession;
   prepareSession(request: {
     providerConfig: RealtimeTranscriptionProviderConfig;
     signal?: AbortSignal;
@@ -110,6 +114,7 @@ type TranscriptTurn = {
 };
 
 const ANALYSIS_FRAME_MS = 20;
+const MAX_OPENING_AUDIO_MS = 8_000;
 const MAX_RESPONSE_BYTES = 256 * 1024;
 class TranscriptionBusyError extends Error {}
 
@@ -370,7 +375,7 @@ function createSession(
   request: RealtimeTranscriptionSessionCreateRequest,
   acquireLocalService: AcquireLocalService,
   logger?: DiagnosticLogger,
-): RealtimeTranscriptionSession {
+): LocalRealtimeTranscriptionSession {
   const config = normalizeConfig(request.providerConfig);
   const clientInputEnd = request.inputEndMode === "client";
   const enhancedLive = Boolean(config.speechProcessorPython);
@@ -380,14 +385,20 @@ function createSession(
     throw new Error("Live speech enhancement requires speechProcessorPython");
   }
   const inputSampleRate = enhancedLive ? 16_000 : 8_000;
+  const sourceSampleRate = request.inputAudioFormat === "pcm16-16khz" ? 16_000 : 8_000;
   const inputBytesPerMs = enhancedLive ? 32 : 8;
   const analysisFrameBytes = inputBytesPerMs * ANALYSIS_FRAME_MS;
+  const analysisFrameSamples = (inputSampleRate * ANALYSIS_FRAME_MS) / 1000;
   const sessionController = new AbortController();
   let connected = false;
   let closed = false;
   let speaking = false;
   let onsetMs = 0;
   let quietMs = 0;
+  let liveQuietMs = 0;
+  let openingConfigured = false;
+  let openingSamplesRemaining = 0;
+  let openingPauseTranscribed = false;
   let speechMs = 0;
   let preRollBytes = 0;
   let preRoll: Buffer[] = [];
@@ -641,6 +652,7 @@ function createSession(
     speaking = false;
     onsetMs = 0;
     quietMs = 0;
+    liveQuietMs = 0;
     speechMs = 0;
     utterance = [];
     utteranceBytes = 0;
@@ -854,11 +866,12 @@ function createSession(
       });
   };
 
+  const reachedAcousticEndpoint = () => !clientInputEnd && liveQuietMs >= config.silenceMs;
   const finishTurn = (explicitInputEnd = false) => {
     const timings = captureTimings();
     input.endpoints = boundedAdd(input.endpoints, 1);
     const audio = Buffer.concat(utterance, utteranceBytes);
-    const silenceEndpoint = explicitInputEnd || (!clientInputEnd && quietMs >= config.silenceMs);
+    const silenceEndpoint = explicitInputEnd || reachedAcousticEndpoint();
     const turn = currentTurn;
     if (turn.speechObservation && liveSpeechGate && silenceEndpoint) {
       turn.speechObservation.frame = liveSpeechGate.captureObservation().frame;
@@ -912,6 +925,10 @@ function createSession(
 
   const analyzeFrame = (chunk: Buffer, evidence?: LiveSpeechEvidence) => {
     const durationMs = ANALYSIS_FRAME_MS;
+    // Count samples after the optional enhancer, which can deliver frames asynchronously.
+    const openingSamplesInFrame = Math.min(analysisFrameSamples, openingSamplesRemaining);
+    openingSamplesRemaining -= openingSamplesInFrame;
+    const liveDurationMs = ((analysisFrameSamples - openingSamplesInFrame) * 1000) / inputSampleRate;
     let loud: boolean;
     if (liveSpeechGate) {
       if (!evidence) {
@@ -991,14 +1008,23 @@ function createSession(
     }
 
     quietMs = loud ? 0 : quietMs + durationMs;
+    liveQuietMs = loud ? 0 : liveQuietMs + liveDurationMs;
     const utteranceMs = utteranceBytes / inputBytesPerMs;
     // Prefer an observed word gap near the hard work cap. This is only a batch
     // boundary, not a user-turn endpoint, and adds neither latency nor overlap.
     const nearCapQuietBoundary =
       utteranceMs >= config.maxUtteranceMs - Math.min(400, config.maxUtteranceMs / 5) &&
       quietMs >= 80;
+    const openingPause =
+      openingSamplesInFrame > 0 &&
+      !openingPauseTranscribed &&
+      !clientInputEnd &&
+      speechMs >= config.minSpeechMs &&
+      quietMs >= config.silenceMs;
+    if (openingPause) openingPauseTranscribed = true;
     if (
-      (!clientInputEnd && quietMs >= config.silenceMs) ||
+      reachedAcousticEndpoint() ||
+      openingPause ||
       nearCapQuietBoundary ||
       utteranceMs >= config.maxUtteranceMs
     ) {
@@ -1052,6 +1078,7 @@ function createSession(
           }
           input.interruptedInputs = boundedAdd(input.interruptedInputs, 1);
           resetTurn();
+          openingSamplesRemaining = 0;
           preRoll = [];
           preRollBytes = 0;
           inputFrame = Buffer.alloc(analysisFrameBytes);
@@ -1122,6 +1149,22 @@ function createSession(
       await processor?.connect();
       connected = true;
       connectedAt ??= performance.now();
+    },
+    beginOpeningAudio(liveStartSample) {
+      if (!connected || closed || openingConfigured || lastRawInputAt !== undefined || inputEnd) {
+        throw new Error("Local media opening audio requires a fresh active input");
+      }
+      if (
+        !Number.isSafeInteger(liveStartSample) ||
+        liveStartSample < 0 ||
+        liveStartSample > (sourceSampleRate * MAX_OPENING_AUDIO_MS) / 1000
+      ) {
+        throw new RangeError("Local media opening audio boundary is out of range");
+      }
+      const samples = (liveStartSample * inputSampleRate) / sourceSampleRate;
+      processor?.beginOpeningAudio(samples);
+      openingConfigured = true;
+      openingSamplesRemaining = samples;
     },
     sendAudio(audio) {
       if (!connected || closed || audio.byteLength === 0) return;

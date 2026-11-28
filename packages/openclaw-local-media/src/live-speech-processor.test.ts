@@ -3,9 +3,13 @@ import { PassThrough } from "node:stream";
 import { spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLiveSpeechProcessor } from "./live-speech-processor.js";
+import { buildLocalRealtimeTranscriptionProvider } from "./realtime-transcription-provider.js";
 
 vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 function mockChild() {
   const child = Object.assign(new EventEmitter(), {
@@ -30,6 +34,91 @@ function responseFrame(): Buffer {
 }
 
 describe("live speech processor", () => {
+  it("drains an eight-second opening burst and queued live frames in order within the pipe budget", async () => {
+    const child = mockChild();
+    const sent: number[] = [];
+    child.stdin.on("data", (frame: Buffer) => sent.push(frame.readUInt16LE(0)));
+    const onFrame = vi.fn();
+    const onError = vi.fn();
+    const processor = createLiveSpeechProcessor({ python: "/opt/stt/bin/python", onFrame, onError });
+    const connected = processor.connect();
+    child.stdout.write(Buffer.from("APM4"));
+    await connected;
+    try {
+      const prefix = Buffer.alloc(400 * 640);
+      for (let frame = 0; frame < 400; frame += 1) prefix.writeUInt16LE(frame, frame * 640);
+      const live = Buffer.alloc(640);
+      live.writeUInt16LE(400);
+      processor.beginOpeningAudio(8 * 16_000);
+      processor.send(prefix);
+      processor.send(live);
+      expect(sent).toHaveLength(100);
+      const drained = processor.drain();
+      for (let index = 0; index < 401; index += 1) {
+        expect(sent.length - index).toBeLessThanOrEqual(100);
+        child.stdout.write(responseFrame());
+      }
+      await drained;
+      expect(sent).toEqual(Array.from({ length: 401 }, (_, index) => index));
+      expect(onFrame).toHaveBeenCalledTimes(401);
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      processor.close();
+    }
+  });
+
+  it("uses only live samples for the first pause even when the enhancer returns audio late", async () => {
+    vi.useFakeTimers();
+    const child = mockChild();
+    const onPartial = vi.fn();
+    const onTranscript = vi.fn();
+    const onError = vi.fn();
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ text: "Synthetic opening request" }))
+      .mockResolvedValueOnce(Response.json({ text: "" }));
+    vi.stubGlobal("fetch", fetch);
+    const provider = buildLocalRealtimeTranscriptionProvider(async () => undefined);
+    const session = provider.createSession({
+      providerConfig: {
+        baseUrl: "http://127.0.0.1:8010/v1",
+        speechProcessorPython: "/opt/stt/bin/python",
+        speechOnsetMs: 40,
+        minSpeechMs: 40,
+        silenceMs: 200,
+      },
+      inputAudioFormat: "pcm16-16khz",
+      onPartial,
+      onTranscript,
+      onError,
+    });
+    const connected = session.connect();
+    child.stdout.write(Buffer.from("APM4"));
+    await connected;
+    try {
+      const voiced = Buffer.alloc(640);
+      for (let offset = 0; offset < voiced.length; offset += 2) {
+        voiced.writeInt16LE(offset % 4 === 0 ? 8192 : -8192, offset);
+      }
+      const voicedResponse = Buffer.concat([voiced, Buffer.alloc(32)]);
+      voicedResponse.writeFloatLE(0.99, 640);
+      voicedResponse.writeFloatLE(2, 652);
+      session.beginOpeningAudio(22 * 320);
+      session.sendAudio(Buffer.concat([...Array<Buffer>(12).fill(voiced), Buffer.alloc(10 * 640)]));
+      session.sendAudio(Buffer.alloc(10 * 640));
+      for (let index = 0; index < 12; index += 1) child.stdout.write(voicedResponse);
+      for (let index = 0; index < 19; index += 1) child.stdout.write(responseFrame());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onPartial).toHaveBeenCalledExactlyOnceWith("Synthetic opening request");
+      expect(onTranscript).not.toHaveBeenCalled();
+      child.stdout.write(responseFrame());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onTranscript).toHaveBeenCalledExactlyOnceWith("Synthetic opening request");
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      session.close();
+    }
+  });
+
   it("drains actual native frames after their callbacks and rejects a partial boundary", async () => {
     const child = mockChild();
     const onFrame = vi.fn();

@@ -68,6 +68,85 @@ function fixture(
   };
 }
 
+describe("opening audio and the first live endpoint", () => {
+  it("transcribes a pause in the prefix provisionally and commits one turn on live silence", async () => {
+    const f = fixture(true);
+    await f.session.connect();
+    try {
+      const prefix = Buffer.concat([speech(200), silence(800)]);
+      f.session.beginOpeningAudio(prefix.length);
+      f.session.sendAudio(prefix);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.onPartial).toHaveBeenCalledExactlyOnceWith("First part");
+      expect(f.onTranscript).not.toHaveBeenCalled();
+
+      f.session.sendAudio(Buffer.concat([speech(240), silence(680)]));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.onTranscript).not.toHaveBeenCalled();
+      f.session.sendAudio(silence(20));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.onTranscript).toHaveBeenCalledExactlyOnceWith("First part last part", {
+        utteranceId: "utterance-1",
+      });
+      expect(f.onSpeechStart).toHaveBeenCalledOnce();
+      expect(f.onError).not.toHaveBeenCalled();
+    } finally {
+      f.session.close();
+    }
+  });
+
+  it("keeps audio crossing a mid-frame boundary in a single model input", async () => {
+    const f = fixture(true, ["Continuous sentence"]);
+    await f.session.connect();
+    try {
+      const prefix = speech(210);
+      const liveSpeech = Buffer.alloc(190 * 8, 0x84);
+      f.session.beginOpeningAudio(prefix.length);
+      f.session.sendAudio(prefix);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.fetch).not.toHaveBeenCalled();
+      f.session.sendAudio(Buffer.concat([liveSpeech, silence()]));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.fetch).toHaveBeenCalledOnce();
+      expect(f.onTranscript).toHaveBeenCalledExactlyOnceWith("Continuous sentence", {
+        utteranceId: "utterance-1",
+      });
+      const file = (f.fetch.mock.calls[0]?.[1]?.body as FormData).get("file") as File;
+      const pcm = Buffer.from(await file.arrayBuffer()).subarray(44);
+      const boundarySample = prefix.length;
+      const beforeAndAfter = pcm.subarray(2 * (boundarySample - 80), 2 * (boundarySample + 80));
+      const expected = Buffer.alloc(320);
+      for (let sample = 0; sample < 160; sample += 1) {
+        expected.writeInt16LE(sample < 80 ? 32124 : 28028, sample * 2);
+      }
+      expect(beforeAndAfter).toEqual(expected);
+    } finally {
+      f.session.close();
+    }
+  });
+
+  it("discards a provisional opening turn on a transport gap", async () => {
+    const f = fixture(true, ["Abandoned prefix", "Fresh request"]);
+    await f.session.connect();
+    try {
+      const prefix = Buffer.concat([speech(200), silence(800)]);
+      f.session.beginOpeningAudio(prefix.length);
+      f.session.sendAudio(prefix);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.onPartial).toHaveBeenCalledExactlyOnceWith("Abandoned prefix");
+      await vi.advanceTimersByTimeAsync(2_050);
+      expect(f.onTranscript).not.toHaveBeenCalled();
+      f.session.sendAudio(Buffer.concat([speech(200), silence()]));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.onTranscript).toHaveBeenCalledExactlyOnceWith("Fresh request", {
+        utteranceId: "utterance-2",
+      });
+    } finally {
+      f.session.close();
+    }
+  });
+});
+
 describe("continuous speech across bounded STT batches", () => {
   it.each([false, true])("does not reopen a rejected size batch (endpoint queued: %s)", async (endpointAlreadyQueued) => {
     const f = fixture(true, [], { maxUtteranceMs: 1_000 });
