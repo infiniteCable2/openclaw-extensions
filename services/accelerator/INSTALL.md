@@ -27,6 +27,39 @@ For a 23:00–07:00 local standby window, set `standby_schedule` to
 `idle_timeout_sec` to `10`. The latter is counted from the final lease release;
 the broker still checks that no GPU client is using the device before detach.
 
+When the broker owns GPU power management, make it the only service that
+explicitly starts the configured NVIDIA persistence unit. Disable independent
+boot enablement for that unit and check that no other units or hotplug rules
+start it. The persistence unit must remain startable by the broker.
+
+## Unexpected PCI link loss
+
+The broker requires three continuous seconds of validated PCI topology before
+initializing the drivers. It then checks that the same sysfs devices are
+present before each driver step and before publishing readiness. PCI address
+reuse after re-enumeration does not preserve lease validity.
+
+If a cold wake sees the link change during enumeration, with the NVIDIA
+module absent and before any broker driver step, it reports
+`pci_link_unstable`. It waits one minute after each unsuccessful attempt
+before trying again. Follow-up observations are passive until the topology
+qualifies. Requests and the standby schedule share this cooldown.
+
+On link loss during driver initialization or operation, the broker invalidates GPU leases,
+reports `fault` with `last_error_stage=pci_link_changed`, and blocks
+further attach or detach attempts. The root-owned
+`/run/openclaw-accelerator/<accelerator-id>.quarantined` marker survives broker
+restarts within the same boot. Policy subscriptions still work.
+
+After a quarantine, check the cable and power and review the kernel journal
+for PCI, NVIDIA and Thunderbolt errors. If the kernel reports an Oops or a
+lockup, recover the host in a maintenance window with a stable link. If the
+kernel is healthy and the topology is stable, stop the broker, remove the
+affected root-owned marker, restart the broker and verify one actual CUDA
+lease. A bookkeeping check in user space cannot interrupt a driver already
+blocked in the kernel. Kernel watchdog and panic recovery are configured
+separately from the broker.
+
 ## Runner and OpenClaw
 
 Install the Python package in a root-owned Python 3.13 environment. For each

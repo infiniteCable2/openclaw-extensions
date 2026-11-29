@@ -43,6 +43,7 @@ LimitNOFILE=1024
 LimitFSIZE=1048576
 TasksMax=64
 ReadOnlyPaths=/etc/openclaw-accelerator /usr/lib/openclaw-accelerator
+ReadWritePaths=/run/openclaw-accelerator
 InaccessiblePaths=-/etc/openclaw -/var/lib/openclaw
 Environment=PYTHONUNBUFFERED=1
 

@@ -122,10 +122,16 @@ class _Backend:
         self.clients = clients
         self.ensure_count = 0
         self.off_count = 0
+        self.generation = (1,)
+
+    def topology_generation(self):
+        return self.generation if self.ready else None
 
     def probe(self):
         if self.ready:
-            return self.broker.HardwareProbe(True, True, True, "nvidia", "snd_hda_intel", self.clients)
+            return self.broker.HardwareProbe(
+                True, True, True, "nvidia", "snd_hda_intel", self.clients, self.generation
+            )
         return self.broker.HardwareProbe(False, False, False, "", "", ())
 
     def ensure_ready(self):
@@ -133,7 +139,8 @@ class _Backend:
         self.ready = True
         return self.probe()
 
-    def power_off(self):
+    def power_off(self, *, generation=None):
+        assert generation is None or generation == self.topology_generation()
         if self.clients:
             raise self.broker.AcceleratorBusyError("busy")
         self.off_count += 1
@@ -323,6 +330,8 @@ def test_repeated_root_port_rescan_covers_delayed_cold_enumeration(
 
     nodes = {
         config.root_port_bdf: root_port,
+        config.branch_bdf: root_port,
+        config.downstream_bridge_bdf: root_port,
         config.gpu_bdf: gpu,
         config.audio_bdf: audio,
     }
@@ -404,7 +413,7 @@ def test_degraded_audio_bound_topology_is_removed_before_reenumeration(
     )
 
     degraded = backend.probe()
-    assert backend._reset_stranded_topology_if_needed(degraded) is True
+    assert backend._reset_stranded_topology_if_needed(degraded, backend.topology_generation()) is True
     assert backend.recovery_status() == {
         "degraded_reset_attempt_count": 1,
         "degraded_reset_success_count": 1,
@@ -435,7 +444,7 @@ def test_degraded_topology_reset_fails_closed_with_device_clients(
         ("embedding-worker",),
     )
     with pytest.raises(broker.AcceleratorBusyError, match="clients"):
-        backend._reset_stranded_topology_if_needed(degraded)
+        backend._reset_stranded_topology_if_needed(degraded, (1,))
 
     assert writes == []
     assert backend.recovery_status() == {
@@ -452,7 +461,7 @@ def test_unclassified_degraded_topology_is_not_mutated(monkeypatch) -> None:
     monkeypatch.setattr(backend, "_write", lambda *args: writes.append(args))
 
     degraded = broker.HardwareProbe(True, True, False, "", "", ())
-    assert backend._reset_stranded_topology_if_needed(degraded) is False
+    assert backend._reset_stranded_topology_if_needed(degraded, (1,)) is False
     assert writes == []
     assert backend.recovery_status() == {
         "degraded_reset_attempt_count": 0,
@@ -483,12 +492,12 @@ def test_ensure_ready_resets_stranded_topology_before_enumeration(
     monkeypatch.setattr(
         backend,
         "_reset_stranded_topology_if_needed",
-        lambda probe: events.append(("reset", probe.gpu_driver)) or True,
+        lambda probe, _generation: events.append(("reset", probe.gpu_driver)) or True,
     )
     monkeypatch.setattr(
         backend,
         "_wait_for_devices",
-        lambda *_args, **_kwargs: events.append(("enumerate", "")),
+        lambda *_args, **_kwargs: events.append(("enumerate", "")) or backend.topology_generation(),
     )
     monkeypatch.setattr(backend, "_bind_if_needed", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(backend, "probe", lambda: next(probes))
@@ -501,7 +510,7 @@ def test_ensure_ready_resets_stranded_topology_before_enumeration(
     )
 
     assert backend.ensure_ready().ready is True
-    assert events[:2] == [("reset", ""), ("enumerate", "")]
+    assert events == [("enumerate", ""), ("reset", ""), ("enumerate", "")]
 
 
 def test_nvidia_readiness_gets_fresh_deadline_after_cold_enumeration(
@@ -519,8 +528,9 @@ def test_nvidia_readiness_gets_fresh_deadline_after_cold_enumeration(
     monkeypatch.setattr(broker.time, "monotonic", clock)
     monkeypatch.setattr(broker.time, "sleep", clock.advance)
 
-    def slow_enumeration(_root_port, _deadline):
+    def slow_enumeration(_root_port, _deadline, **_kwargs):
         clock.advance(config.attach_timeout_sec - 0.5)
+        return backend.topology_generation()
 
     monkeypatch.setattr(backend, "_wait_for_devices", slow_enumeration)
     monkeypatch.setattr(backend, "_bind_if_needed", lambda *_args, **_kwargs: None)
@@ -576,7 +586,9 @@ def test_nvidia_readiness_retries_hung_management_probes_within_phase_budget(
 
     monkeypatch.setattr(backend, "_pci_node", lambda _bdf: root_port)
     monkeypatch.setattr(backend, "_validate_identity", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(backend, "_wait_for_devices", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        backend, "_wait_for_devices", lambda *_args, **_kwargs: backend.topology_generation()
+    )
     monkeypatch.setattr(backend, "_bind_if_needed", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(broker.time, "monotonic", clock)
     monkeypatch.setattr(broker.time, "sleep", clock.advance)
@@ -636,7 +648,9 @@ def test_cuda_driver_readiness_retries_within_same_phase_budget(
 
     monkeypatch.setattr(backend, "_pci_node", lambda _bdf: root_port)
     monkeypatch.setattr(backend, "_validate_identity", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(backend, "_wait_for_devices", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        backend, "_wait_for_devices", lambda *_args, **_kwargs: backend.topology_generation()
+    )
     monkeypatch.setattr(backend, "_bind_if_needed", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(broker.time, "monotonic", clock)
     monkeypatch.setattr(broker.time, "sleep", clock.advance)
@@ -780,11 +794,13 @@ def test_failed_wake_remains_faulted_and_retry_reverifies_structural_hardware() 
                 )
             return self.probe()
 
+    clock = _Clock()
     backend = DelayedNvidiaBackend(broker, ready=False)
     manager = broker.AcceleratorManager(
         config,
         backend,
         start_monitor=False,
+        monotonic=clock,
     )
 
     with pytest.raises(broker.AcceleratorUnavailableError):
@@ -796,6 +812,10 @@ def test_failed_wake_remains_faulted_and_retry_reverifies_structural_hardware() 
     assert failed_status["hardware"]["gpu_driver_ready"] is True
     assert failed_status["last_error_stage"] == "nvidia_readiness"
 
+    with pytest.raises(broker.AcceleratorUnavailableError, match="cooling down"):
+        manager.acquire(owner_uid=1000, consumer="stt", ttl_sec=60)
+    assert backend.ensure_count == 1
+    clock.advance(broker.LIFECYCLE_RETRY_INTERVAL_SEC)
     acquired = manager.acquire(owner_uid=1000, consumer="stt", ttl_sec=60)
     assert backend.ensure_count == 2
     assert acquired["state"] == "ready"
@@ -939,6 +959,207 @@ def test_broker_wakes_off_hardware_at_day_boundary_without_gpu_lease() -> None:
     assert renewed["unload_requested"] is False
     assert manager.tick() is False
     assert backend.ensure_count == 1
+
+
+@pytest.mark.parametrize("loss_at", ["enumeration", "module_load", "management_probe"])
+def test_day_wake_stops_on_link_loss_even_if_same_pci_addresses_return(
+    tmp_path, monkeypatch, loss_at
+) -> None:
+    broker = _broker_module()
+    profile = _profile(automatic=True)
+    profile["standby_schedule"] = {
+        "timezone": "Europe/Berlin", "start": "23:00", "end": "07:00",
+    }
+    config = broker.AcceleratorConfig.from_dict("primary_cuda", profile)
+    clock = _Clock()
+    epoch = _Clock()
+    epoch.value = broker.datetime(
+        2026, 11, 29, 6, 59, 59, tzinfo=broker.ZoneInfo("Europe/Berlin")
+    ).timestamp()
+    backend = broker.LinuxPciNvidiaBackend(config)
+    marker = tmp_path / "quarantine"
+    generation = (1,)
+    commands = []
+    wake_started_at = clock.value + 1
+
+    def sleep(seconds):
+        nonlocal generation
+        clock.advance(seconds)
+        if loss_at == "enumeration" and clock.value >= wake_started_at + 2:
+            generation = None
+
+    def run(argv, **_kwargs):
+        nonlocal generation
+        commands.append(tuple(argv))
+        if (loss_at == "module_load" and argv[:2] == [broker._MODPROBE, "nvidia"]
+                or loss_at == "management_probe" and argv[0] == broker._NVIDIA_SMI):
+            generation = (2,)
+        return broker.subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(broker.time, "monotonic", clock)
+    monkeypatch.setattr(broker.time, "sleep", sleep)
+    monkeypatch.setattr(backend, "_pci_node", lambda _bdf: tmp_path)
+    monkeypatch.setattr(backend, "_validate_identity", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(backend, "_validate_topology", lambda: None)
+    monkeypatch.setattr(backend, "_bind_if_needed", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(backend, "_nvidia_module_loaded", lambda: loss_at == "enumeration")
+    monkeypatch.setattr(backend, "topology_generation", lambda: generation)
+    monkeypatch.setattr(backend, "probe", lambda: broker.HardwareProbe(
+        True, True, True, "nvidia", "snd_hda_intel", ()
+    ))
+    monkeypatch.setattr(backend, "_run", run)
+    manager = broker.AcceleratorManager(
+        config, backend, start_monitor=False, monotonic=clock, epoch=epoch,
+        quarantine_path=marker,
+    )
+
+    assert manager.tick() is False
+    clock.advance(1)
+    epoch.advance(1)
+    assert manager.tick() is False
+    assert marker.read_text(encoding="ascii").strip() == "pci_link_changed"
+    assert manager.status()["last_error_stage"] == "pci_link_changed"
+    assert broker._CUDA_DRIVER_READINESS_QUERY not in commands
+    if loss_at == "enumeration":
+        assert commands == []
+    elif loss_at == "module_load":
+        assert commands == [(broker._MODPROBE, "nvidia")]
+    else:
+        assert sum(argv[0] == broker._NVIDIA_SMI for argv in commands) == 1
+
+    generation = (2,)
+    snapshot = list(commands)
+    restarted = broker.AcceleratorManager(
+        config, backend, start_monitor=False, monotonic=clock, epoch=epoch,
+        quarantine_path=marker,
+    )
+    clock.advance(60)
+    assert restarted.tick() is False
+    with pytest.raises(broker.AcceleratorQuarantinedError):
+        restarted.acquire(owner_uid=1000, consumer="stt", ttl_sec=60)
+    assert restarted.status()["quarantined"] is True
+    assert commands == snapshot
+
+
+def test_unstable_cold_wake_repeats_passive_observation_after_one_minute(
+    tmp_path, monkeypatch
+) -> None:
+    broker = _broker_module()
+    profile = _profile(automatic=True)
+    profile["standby_schedule"] = {
+        "timezone": "Europe/Berlin", "start": "23:00", "end": "07:00",
+    }
+    config = broker.AcceleratorConfig.from_dict("primary_cuda", profile)
+    clock = _Clock()
+    epoch = broker.datetime(
+        2026, 11, 29, 7, 0, tzinfo=broker.ZoneInfo("Europe/Berlin")
+    ).timestamp()
+    backend = broker.LinuxPciNvidiaBackend(config)
+    marker = tmp_path / "quarantine"
+    generation = (1,)
+    first_drop_at = clock.value + 2
+    commands = []
+    observations = []
+    original_wait = backend._wait_for_devices
+
+    def wait(root, deadline, *, allow_rescan=True):
+        observations.append((clock.value, allow_rescan))
+        return original_wait(root, deadline, allow_rescan=allow_rescan)
+
+    def sleep(seconds):
+        nonlocal generation
+        clock.advance(seconds)
+        if generation == (1,) and clock.value >= first_drop_at:
+            generation = None
+
+    def run(argv, **_kwargs):
+        commands.append((clock.value, tuple(argv)))
+        return broker.subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(broker.time, "monotonic", clock)
+    monkeypatch.setattr(broker.time, "sleep", sleep)
+    monkeypatch.setattr(backend, "_pci_node", lambda _bdf: tmp_path)
+    monkeypatch.setattr(backend, "_validate_identity", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(backend, "_validate_topology", lambda: None)
+    monkeypatch.setattr(backend, "_bind_if_needed", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(backend, "_nvidia_module_loaded", lambda: False)
+    monkeypatch.setattr(backend, "topology_generation", lambda: generation)
+    monkeypatch.setattr(backend, "probe", lambda: broker.HardwareProbe(
+        True, True, True, "nvidia", "snd_hda_intel", ()
+    ))
+    monkeypatch.setattr(backend, "_wait_for_devices", wait)
+    monkeypatch.setattr(backend, "_run", run)
+    manager = broker.AcceleratorManager(
+        config, backend, start_monitor=False, monotonic=clock, epoch=lambda: epoch,
+        quarantine_path=marker,
+    )
+
+    assert not manager.tick()
+    first_failure_at = clock.value
+    assert manager.status()["last_error_stage"] == "pci_link_unstable"
+    assert not marker.exists()
+    clock.advance(59)
+    assert not manager.tick()
+    with pytest.raises(broker.AcceleratorUnavailableError, match="cooling down"):
+        manager.acquire(owner_uid=1000, consumer="stt", ttl_sec=60)
+    assert len(observations) == 1
+    clock.advance(1)
+    assert not manager.tick()
+    assert observations[1] == (first_failure_at + 60, False)
+    assert commands == []
+
+    generation = (2,)
+    second_failure_at = clock.value
+    clock.advance(60)
+    assert manager.tick()
+    assert observations[2] == (second_failure_at + 60, False)
+    assert commands[0][0] >= observations[2][0] + broker.PCI_ENUMERATION_STABLE_SEC
+    assert manager.status()["readiness_verified"] is True
+    assert not marker.exists()
+
+
+def test_link_change_revokes_gpu_leases_but_keeps_policy_subscription() -> None:
+    broker = _broker_module()
+    config = broker.AcceleratorConfig.from_dict("primary_cuda", _profile())
+    backend = _Backend(broker)
+    manager = broker.AcceleratorManager(config, backend, start_monitor=False)
+    lease = manager.acquire(owner_uid=1000, consumer="tts", ttl_sec=60)
+    policy = manager.subscribe_policy(owner_uid=1000, consumer="tts", ttl_sec=60)
+    backend.generation = (2,)
+
+    with pytest.raises(broker.LeaseNotFoundError):
+        manager.renew(owner_uid=1000, token=lease["lease_id"], ttl_sec=60)
+    status = manager.status()
+    assert status["lease_count"] == 0
+    assert status["readiness_verified"] is False
+    assert status["quarantined"] is True
+    assert manager.renew_policy(owner_uid=1000, token=policy["lease_id"], ttl_sec=60)
+    assert backend.ensure_count == 1
+
+
+def test_sysfs_generation_changes_when_a_pci_address_gets_reused(tmp_path, monkeypatch) -> None:
+    broker = _broker_module()
+    config = broker.AcceleratorConfig.from_dict("primary_cuda", _profile())
+    backend = broker.LinuxPciNvidiaBackend(config)
+    nodes = {
+        bdf: tmp_path / name
+        for bdf, name in (
+            (config.root_port_bdf, "root-port"),
+            (config.branch_bdf, "branch"),
+            (config.downstream_bridge_bdf, "downstream"),
+            (config.gpu_bdf, "gpu"),
+            (config.audio_bdf, "audio"),
+        )
+    }
+    for path in nodes.values():
+        path.mkdir()
+    monkeypatch.setattr(backend, "_pci_node", nodes.__getitem__)
+    before = backend.topology_generation()
+    gpu = nodes[config.gpu_bdf]
+    gpu.rename(tmp_path / "previous-gpu")
+    assert backend.topology_generation() is None
+    gpu.mkdir()
+    assert backend.topology_generation() not in (None, before)
 
 
 def test_policy_lease_expiry_does_not_keep_hardware_awake() -> None:

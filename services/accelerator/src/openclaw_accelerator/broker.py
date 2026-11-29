@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import os
 import re
@@ -16,7 +17,7 @@ import subprocess
 import threading
 import time
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -29,10 +30,11 @@ MAX_REQUEST_BYTES = 16_384
 MAX_RESPONSE_BYTES = 65_536
 REQUEST_TIMEOUT_SEC = 5.0
 MONITOR_FAILURE_RETRY_SEC = 10.0
+LIFECYCLE_RETRY_INTERVAL_SEC = 60.0
 MAX_REQUESTS_PER_MINUTE = 120
 MAX_LEASES_PER_UID = 32
 NVIDIA_READINESS_ATTEMPT_TIMEOUT_SEC = 10.0
-PCI_ENUMERATION_STABLE_SEC = 0.5
+PCI_ENUMERATION_STABLE_SEC = 3.0
 DEGRADED_RESET_TIMEOUT_SEC = 5.0
 PROTOCOL_VERSION = 1
 
@@ -81,6 +83,18 @@ class AcceleratorUnavailableError(AcceleratorError):
     def __init__(self, message: str, *, stage: str = "") -> None:
         super().__init__(message)
         self.stage = str(stage or "")
+
+
+class AcceleratorLinkChangedError(AcceleratorUnavailableError):
+    def __init__(self) -> None:
+        super().__init__("accelerator PCI topology changed unexpectedly", stage="pci_link_changed")
+
+
+class AcceleratorQuarantinedError(AcceleratorUnavailableError):
+    retryable = False
+
+    def __init__(self) -> None:
+        super().__init__("accelerator requires operator recovery", stage="pci_link_changed")
 
 
 class LeaseNotFoundError(AcceleratorError):
@@ -325,6 +339,7 @@ class HardwareProbe:
     gpu_driver: str
     audio_driver: str
     client_names: tuple[str, ...]
+    topology: tuple[int, ...] | None = None
 
     @property
     def ready(self) -> bool:
@@ -356,8 +371,9 @@ class HardwareProbe:
 
 class AcceleratorBackend(Protocol):
     def probe(self) -> HardwareProbe: ...
+    def topology_generation(self) -> tuple[int, ...] | None: ...
     def ensure_ready(self) -> HardwareProbe: ...
-    def power_off(self) -> HardwareProbe: ...
+    def power_off(self, *, generation: tuple[int, ...] | None = None) -> HardwareProbe: ...
 
 
 class LinuxPciNvidiaBackend:
@@ -365,6 +381,7 @@ class LinuxPciNvidiaBackend:
         self.config = config
         self._degraded_reset_attempt_count = 0
         self._degraded_reset_success_count = 0
+        self._observe_only_after_link_loss = False
 
     @staticmethod
     def _pci_node(bdf: str) -> Path:
@@ -526,32 +543,62 @@ class LinuxPciNvidiaBackend:
             client_names=self._client_names(),
         )
 
-    def _wait_for_devices(self, root_port: Path, deadline: float) -> None:
-        gpu = self._pci_node(self.config.gpu_bdf)
-        audio = self._pci_node(self.config.audio_bdf)
+    def topology_generation(self) -> tuple[int, ...] | None:
+        # A re-enumerated PCI function can reuse its address. Compare sysfs
+        # directory inodes so that an address match alone cannot renew a lease.
+        try:
+            return tuple(self._pci_node(bdf).stat().st_ino for bdf in (
+                self.config.root_port_bdf,
+                self.config.branch_bdf,
+                self.config.downstream_bridge_bdf,
+                self.config.gpu_bdf,
+                self.config.audio_bdf,
+            ))
+        except OSError:
+            return None
+
+    def _require_topology(self, generation: tuple[int, ...] | None) -> None:
+        if generation is None or self.topology_generation() != generation:
+            raise AcceleratorLinkChangedError()
+
+    @staticmethod
+    def _nvidia_module_loaded() -> bool:
+        return Path("/sys/module/nvidia").is_dir()
+
+    def _wait_for_devices(
+        self, root_port: Path, deadline: float, *, allow_rescan: bool = True
+    ) -> tuple[int, ...]:
         rescan = root_port / "rescan"
         next_rescan = 0.0
         stable_since: float | None = None
+        generation: tuple[int, ...] | None = None
         last_topology_error: Exception | None = None
         while time.monotonic() < deadline:
-            if gpu.is_dir() and audio.is_dir():
+            current = self.topology_generation()
+            if generation is not None and current != generation:
+                raise AcceleratorLinkChangedError()
+            if current is not None:
                 try:
                     self._validate_topology()
                 except (AcceleratorUnavailableError, OSError) as exc:
+                    if generation is not None:
+                        self._require_topology(generation)
                     last_topology_error = exc
                     stable_since = None
                 else:
+                    self._require_topology(current)
                     now = time.monotonic()
+                    generation = current
                     if stable_since is None:
                         stable_since = now
                     elif now - stable_since >= PCI_ENUMERATION_STABLE_SEC:
-                        return
+                        return generation
                     time.sleep(0.1)
                     continue
             else:
                 stable_since = None
             now = time.monotonic()
-            if now >= next_rescan:
+            if allow_rescan and now >= next_rescan:
                 if not rescan.exists():
                     raise AcceleratorUnavailableError(
                         "accelerator root-port rescan is unavailable",
@@ -571,7 +618,9 @@ class LinuxPciNvidiaBackend:
             stage="pci_enumeration",
         ) from last_topology_error
 
-    def _reset_stranded_topology_if_needed(self, probe: HardwareProbe) -> bool:
+    def _reset_stranded_topology_if_needed(
+        self, probe: HardwareProbe, generation: tuple[int, ...]
+    ) -> bool:
         stranded = (
             probe.branch_present
             and probe.gpu_present
@@ -589,7 +638,9 @@ class LinuxPciNvidiaBackend:
                 "degraded accelerator still has non-persistence clients"
             )
         self._degraded_reset_attempt_count += 1
+        removal_requested = False
         try:
+            self._require_topology(generation)
             self._validate_topology()
             self._run(
                 [_SYSTEMCTL, "stop", self.config.persistence_service],
@@ -601,12 +652,14 @@ class LinuxPciNvidiaBackend:
                     "degraded accelerator still has open device clients"
                 )
             audio = self._pci_node(self.config.audio_bdf)
+            self._require_topology(generation)
             if self._driver(audio) == "snd_hda_intel":
                 self._write(
                     Path("/sys/bus/pci/drivers/snd_hda_intel/unbind"),
                     self.config.audio_bdf + "\n",
                 )
             for module in ("nvidia_uvm", "nvidia_drm", "nvidia_modeset", "nvidia"):
+                self._require_topology(generation)
                 self._run(
                     [_MODPROBE, "-r", module],
                     check=False,
@@ -619,7 +672,9 @@ class LinuxPciNvidiaBackend:
                     "degraded accelerator branch remove interface is unavailable",
                     stage="degraded_topology_reset",
                 )
+            self._require_topology(generation)
             self._write(remove, "1\n")
+            removal_requested = True
             deadline = time.monotonic() + min(
                 DEGRADED_RESET_TIMEOUT_SEC,
                 self.config.attach_timeout_sec,
@@ -634,8 +689,12 @@ class LinuxPciNvidiaBackend:
                 stage="degraded_topology_reset",
             )
         except (AcceleratorBusyError, AcceleratorUnavailableError):
+            if not removal_requested:
+                self._require_topology(generation)
             raise
         except Exception as exc:
+            if not removal_requested:
+                self._require_topology(generation)
             raise AcceleratorUnavailableError(
                 "degraded accelerator topology reset failed",
                 stage="degraded_topology_reset",
@@ -653,6 +712,7 @@ class LinuxPciNvidiaBackend:
         driver_name: str,
         *,
         deadline: float,
+        generation: tuple[int, ...],
     ) -> None:
         node = self._pci_node(bdf)
         bind = Path("/sys/bus/pci/drivers") / driver_name / "bind"
@@ -663,6 +723,7 @@ class LinuxPciNvidiaBackend:
             )
         last_error: OSError | None = None
         while time.monotonic() < deadline:
+            self._require_topology(generation)
             if self._driver(node) == driver_name:
                 return
             try:
@@ -670,6 +731,7 @@ class LinuxPciNvidiaBackend:
             except OSError as exc:
                 last_error = exc
             time.sleep(0.1)
+        self._require_topology(generation)
         if self._driver(node) == driver_name:
             return
         raise AcceleratorUnavailableError(
@@ -689,15 +751,38 @@ class LinuxPciNvidiaBackend:
             vendor_id=self.config.root_port_vendor_id,
             device_id=self.config.root_port_device_id,
         )
-        self._reset_stranded_topology_if_needed(self.probe())
         enumeration_deadline = time.monotonic() + self.config.attach_timeout_sec
-        self._wait_for_devices(root_port, enumeration_deadline)
+        nvidia_was_loaded = self._nvidia_module_loaded()
+        try:
+            generation = self._wait_for_devices(
+                root_port, enumeration_deadline,
+                allow_rescan=not self._observe_only_after_link_loss,
+            )
+        except AcceleratorLinkChangedError as exc:
+            if nvidia_was_loaded or self._nvidia_module_loaded():
+                raise
+            self._observe_only_after_link_loss = True
+            raise AcceleratorUnavailableError(
+                "accelerator link changed during the wake observation window",
+                stage="pci_link_unstable",
+            ) from exc
+        self._observe_only_after_link_loss = False
+        if self._reset_stranded_topology_if_needed(self.probe(), generation):
+            enumeration_deadline = time.monotonic() + self.config.attach_timeout_sec
+            generation = self._wait_for_devices(root_port, enumeration_deadline)
+        try:
+            return self._initialize_drivers(generation)
+        except Exception:
+            self._require_topology(generation)
+            raise
 
+    def _initialize_drivers(self, generation: tuple[int, ...]) -> HardwareProbe:
         # Cold Thunderbolt enumeration and NVIDIA userspace initialization are
         # independent bounded phases.  Reusing the enumeration deadline here
         # can leave no time for module binding or nvidia-smi after a slow wake.
         driver_deadline = time.monotonic() + self.config.attach_timeout_sec
         for module in ("nvidia", "nvidia_modeset", "nvidia_drm", "nvidia_uvm", "snd_hda_intel"):
+            self._require_topology(generation)
             self._run(
                 [_MODPROBE, module],
                 timeout=max(1.0, driver_deadline - time.monotonic()),
@@ -707,12 +792,15 @@ class LinuxPciNvidiaBackend:
             self.config.gpu_bdf,
             "nvidia",
             deadline=driver_deadline,
+            generation=generation,
         )
         self._bind_if_needed(
             self.config.audio_bdf,
             "snd_hda_intel",
             deadline=driver_deadline,
+            generation=generation,
         )
+        self._require_topology(generation)
         self._run(
             [_SYSTEMCTL, "start", self.config.persistence_service],
             timeout=self.config.attach_timeout_sec,
@@ -726,6 +814,7 @@ class LinuxPciNvidiaBackend:
         last_readiness_stage = "nvidia_readiness"
         readiness_succeeded = False
         while time.monotonic() < readiness_deadline:
+            self._require_topology(generation)
             remaining = readiness_deadline - time.monotonic()
             try:
                 self._run(
@@ -744,6 +833,7 @@ class LinuxPciNvidiaBackend:
             remaining = readiness_deadline - time.monotonic()
             if remaining <= 0.0:
                 break
+            self._require_topology(generation)
             try:
                 self._run(
                     list(_CUDA_DRIVER_READINESS_QUERY),
@@ -766,46 +856,55 @@ class LinuxPciNvidiaBackend:
                 stage=last_readiness_stage,
             ) from last_readiness_error
         probe = self.probe()
+        self._require_topology(generation)
         if not probe.ready:
             raise AcceleratorUnavailableError(
                 "accelerator failed its readiness contract",
                 stage="readiness_validation",
             )
-        return probe
+        return replace(probe, topology=generation)
 
-    def power_off(self) -> HardwareProbe:
+    def power_off(self, *, generation: tuple[int, ...] | None = None) -> HardwareProbe:
         probe = self.probe()
         blocking_clients = tuple(name for name in probe.client_names if name != "nvidia-persiste")
         if blocking_clients:
             raise AcceleratorBusyError("accelerator still has non-persistence clients")
+        if generation is None:
+            generation = self.topology_generation()
+        self._require_topology(generation)
         self._validate_topology()
+        removal_requested = False
         try:
+            self._require_topology(generation)
             self._run([_SYSTEMCTL, "stop", self.config.persistence_service])
             time.sleep(0.25)
             if self._client_names():
                 raise AcceleratorBusyError("accelerator still has open device clients")
             audio = self._pci_node(self.config.audio_bdf)
+            self._require_topology(generation)
             if self._driver(audio) == "snd_hda_intel":
                 self._write(
                     Path("/sys/bus/pci/drivers/snd_hda_intel/unbind"),
                     self.config.audio_bdf + "\n",
                 )
             for module in ("nvidia_uvm", "nvidia_drm", "nvidia_modeset", "nvidia"):
+                self._require_topology(generation)
                 self._run([_MODPROBE, "-r", module])
             branch = self._pci_node(self.config.branch_bdf)
             remove = branch / "remove"
             if not remove.exists():
                 raise AcceleratorUnavailableError("accelerator branch remove interface is unavailable")
+            self._require_topology(generation)
             self._write(remove, "1\n")
+            removal_requested = True
             probe = self.probe()
             if not probe.off:
+                self._require_topology(generation)
                 raise AcceleratorUnavailableError("accelerator branch remained present after removal")
             return probe
         except Exception:
-            try:
-                self.ensure_ready()
-            except Exception:
-                pass
+            if not removal_requested:
+                self._require_topology(generation)
             raise
 
 
@@ -825,6 +924,7 @@ class AcceleratorManager:
         backend: AcceleratorBackend,
         *,
         start_monitor: bool = True,
+        quarantine_path: Path | None = None,
         monotonic=time.monotonic,
         epoch=time.time,
     ) -> None:
@@ -842,9 +942,17 @@ class AcceleratorManager:
         self._last_error = ""
         self._last_error_stage = ""
         self._readiness_verified = False
+        self._ready_topology: tuple[int, ...] | None = None
+        self._quarantine_path = quarantine_path
+        self._quarantined = quarantine_path is not None and quarantine_path.exists()
         self._stop_event = threading.Event()
         self._monitor: threading.Thread | None = None
-        self._reconcile_locked()
+        if self._quarantined:
+            self._state = "fault"
+            self._last_error = AcceleratorQuarantinedError.__name__
+            self._last_error_stage = "pci_link_changed"
+        else:
+            self._reconcile_locked()
         if start_monitor:
             self._monitor = threading.Thread(target=self._monitor_loop, daemon=True)
             self._monitor.start()
@@ -885,6 +993,59 @@ class AcceleratorManager:
             self._policy_leases.pop(token, None)
         if expired and not self._leases:
             self._idle_since = now
+
+    def _record_failure_locked(self, exc: Exception) -> None:
+        self._state = "fault"
+        self._readiness_verified = False
+        self._ready_topology = None
+        self._last_error = type(exc).__name__
+        self._last_error_stage = str(getattr(exc, "stage", "") or "")
+        self._next_wake_attempt = self._monotonic() + LIFECYCLE_RETRY_INTERVAL_SEC
+        if isinstance(exc, AcceleratorLinkChangedError):
+            self._quarantined = True
+            self._leases.clear()
+            self._idle_since = self._monotonic()
+            logging.error("Accelerator PCI link changed; GPU access quarantined pending operator recovery")
+            if self._quarantine_path is not None:
+                try:
+                    with self._quarantine_path.open("x", encoding="ascii") as marker:
+                        marker.write("pci_link_changed\n")
+                except FileExistsError:
+                    pass
+                except OSError:
+                    logging.error("Accelerator could not persist the PCI link quarantine")
+        else:
+            logging.warning(
+                "Accelerator lifecycle failed at stage %s",
+                self._last_error_stage or "unknown",
+            )
+
+    def _observe_topology_locked(self) -> None:
+        if (self._ready_topology is not None
+                and self.backend.topology_generation() != self._ready_topology):
+            self._record_failure_locked(AcceleratorLinkChangedError())
+
+    def _ensure_ready_locked(self) -> HardwareProbe:
+        if self._quarantined:
+            raise AcceleratorQuarantinedError()
+        if self._monotonic() < self._next_wake_attempt:
+            raise AcceleratorUnavailableError(
+                "accelerator retry is cooling down", stage=self._last_error_stage
+            )
+        self._state = "attaching"
+        try:
+            probe = self.backend.ensure_ready()
+            if probe.topology is None or self.backend.topology_generation() != probe.topology:
+                raise AcceleratorLinkChangedError()
+        except Exception as exc:
+            self._record_failure_locked(exc)
+            raise
+        self._state = "ready"
+        self._readiness_verified = True
+        self._ready_topology = probe.topology
+        self._last_error = ""
+        self._last_error_stage = ""
+        return probe
 
     def _lease_ttl(self, ttl_sec: float | None) -> float:
         if ttl_sec is not None and (
@@ -927,23 +1088,20 @@ class AcceleratorManager:
         with self._lock:
             now = self._monotonic()
             self._reap_locked(now)
+            self._observe_topology_locked()
+            if self._quarantined:
+                raise AcceleratorQuarantinedError()
             if sum(1 for lease in self._leases.values() if lease.owner_uid == owner_uid) >= MAX_LEASES_PER_UID:
                 raise AcceleratorBusyError("lease limit reached")
             probe = self.backend.probe()
-            if not probe.ready or not self._readiness_verified:
-                self._state = "attaching"
-                try:
-                    probe = self.backend.ensure_ready()
-                except Exception as exc:
-                    self._state = "fault"
-                    self._readiness_verified = False
-                    self._last_error = type(exc).__name__
-                    self._last_error_stage = str(getattr(exc, "stage", "") or "")
-                    raise
-            self._state = "ready"
-            self._readiness_verified = True
-            self._last_error = ""
-            self._last_error_stage = ""
+            self._observe_topology_locked()
+            if self._quarantined:
+                raise AcceleratorQuarantinedError()
+            if self._readiness_verified and not probe.ready:
+                self._record_failure_locked(AcceleratorLinkChangedError())
+                raise AcceleratorQuarantinedError()
+            if not self._readiness_verified:
+                probe = self._ensure_ready_locked()
             token = secrets.token_urlsafe(32)
             expires_epoch = self._epoch() + ttl
             self._leases[token] = Lease(token, owner_uid, consumer, now + ttl, expires_epoch)
@@ -962,6 +1120,7 @@ class AcceleratorManager:
         with self._lock:
             now = self._monotonic()
             self._reap_locked(now)
+            self._observe_topology_locked()
             lease = self._leases.get(token)
             if lease is None:
                 raise LeaseNotFoundError("lease was not found")
@@ -1035,10 +1194,15 @@ class AcceleratorManager:
         with self._lock:
             now = self._monotonic()
             self._reap_locked(now)
+            self._observe_topology_locked()
             probe = self.backend.probe()
-            if probe.ready and self._readiness_verified:
+            if self._readiness_verified and not probe.ready:
+                self._record_failure_locked(AcceleratorLinkChangedError())
+            if self._quarantined:
+                self._state = "fault"
+            elif probe.ready and self._readiness_verified:
                 self._state = "ready"
-            elif probe.ready and self._last_error:
+            elif self._last_error:
                 self._state = "fault"
             elif probe.ready:
                 self._state = "degraded"
@@ -1065,6 +1229,7 @@ class AcceleratorManager:
                 ),
                 "last_error_type": self._last_error,
                 "last_error_stage": self._last_error_stage,
+                "quarantined": self._quarantined,
                 "readiness_verified": self._readiness_verified,
                 "hardware": probe.public_payload(),
                 "recovery": (
@@ -1083,36 +1248,35 @@ class AcceleratorManager:
         with self._lock:
             now = self._monotonic()
             self._reap_locked(now)
+            self._observe_topology_locked()
+            if self._quarantined:
+                return False
             if not self._policy_locked(self._epoch())["unload_requested"]:
                 if (self.config.automatic_power_management
                         and self.config.standby_schedule is not None
-                        and (not self._readiness_verified or not self.backend.probe().ready)
+                        and not self._readiness_verified
                         and now >= self._next_wake_attempt):
                     try:
-                        self.backend.ensure_ready()
-                    except Exception as exc:
-                        self._state = "fault"
-                        self._readiness_verified = False
-                        self._last_error = type(exc).__name__
-                        self._last_error_stage = str(getattr(exc, "stage", "") or "")
-                        self._next_wake_attempt = now + MONITOR_FAILURE_RETRY_SEC
+                        self._ensure_ready_locked()
+                    except Exception:
                         return False
-                    self._state = "ready"
-                    self._readiness_verified = True
-                    self._last_error = ""
-                    self._last_error_stage = ""
                     return True
                 return False
-            if not self.config.automatic_power_management or self._leases:
+            if (not self.config.automatic_power_management
+                    or self._leases or now < self._next_wake_attempt):
                 return False
             if now - self._started_at < self.config.startup_guard_sec:
                 return False
             if now - self._idle_since < self.config.idle_timeout_sec:
                 return False
             probe = self.backend.probe()
+            self._observe_topology_locked()
+            if self._quarantined:
+                return False
             if probe.off:
                 self._state = "off"
                 self._readiness_verified = False
+                self._ready_topology = None
                 return False
             if not probe.ready:
                 self._state = "degraded"
@@ -1120,22 +1284,20 @@ class AcceleratorManager:
                 return False
             self._state = "detaching"
             try:
-                self.backend.power_off()
+                self.backend.power_off(generation=self._ready_topology)
             except AcceleratorBusyError as exc:
                 self._state = "ready"
                 self._last_error = type(exc).__name__
-                self._last_error_stage = str(getattr(exc, "stage", "") or "")
+                self._last_error_stage = ""
                 self._idle_since = now
                 return False
             except Exception as exc:
-                self._readiness_verified = False
-                self._state = "fault"
-                self._last_error = type(exc).__name__
-                self._last_error_stage = str(getattr(exc, "stage", "") or "")
+                self._record_failure_locked(exc)
                 self._idle_since = now
                 return False
             self._state = "off"
             self._readiness_verified = False
+            self._ready_topology = None
             self._last_error = ""
             self._last_error_stage = ""
             return True
@@ -1156,12 +1318,18 @@ class AcceleratorManager:
 
 
 class BrokerRuntime:
-    def __init__(self, config: BrokerConfig, *, start_monitor: bool = True) -> None:
+    def __init__(
+        self, config: BrokerConfig, *, start_monitor: bool = True, quarantine_dir: Path | None = None
+    ) -> None:
         self.managers = {
             accelerator_id: AcceleratorManager(
                 profile,
                 LinuxPciNvidiaBackend(profile),
                 start_monitor=start_monitor,
+                quarantine_path=(
+                    quarantine_dir / f"{accelerator_id}.quarantined"
+                    if quarantine_dir is not None else None
+                ),
             )
             for accelerator_id, profile in config.accelerators.items()
         }
@@ -1327,7 +1495,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Bounded OpenClaw accelerator lifecycle broker")
     parser.add_argument("--config", type=Path, required=True)
     args = parser.parse_args()
-    runtime = BrokerRuntime(BrokerConfig.from_path(args.config))
+    runtime = BrokerRuntime(
+        BrokerConfig.from_path(args.config), quarantine_dir=DEFAULT_SOCKET_PATH.parent
+    )
     server = AcceleratorServer(_systemd_socket(), runtime)
 
     def request_shutdown(_signum: int, _frame: Any) -> None:
