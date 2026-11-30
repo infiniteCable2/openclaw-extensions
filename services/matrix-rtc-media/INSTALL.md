@@ -33,6 +33,41 @@ fails. Replace the bridge and OpenClaw transport in one atomic,
 rollback-protected cutover because stdin framing and the `clear_output`
 acknowledgement form one versioned contract.
 
+## Release dependency acceptance
+
+Before selecting a composite OpenClaw release, its installation preflight must
+verify the configured bridge executable in that candidate, not the previous
+release or the build workspace. Record its checksum and build provenance, check
+executable access as the runtime user, and verify its native library closure.
+An offline startup handshake must advertise the capabilities expected by the
+matching Matrix transport. Stop and join the probe without sending a `start`
+envelope or connecting to a real call. A missing artifact or incompatible
+handshake rejects the candidate before changing the release pointer.
+
+Encrypted Matrix attachments also require the native attachment implementation
+from the installed `@matrix-org/matrix-sdk-crypto-nodejs` package. Successful
+Matrix message synchronization or the presence of its package manifest does
+not prove that this binding is installed. Prepare the platform binding during
+installation from the exact package version and verified artifact provenance;
+do not reuse a different version's binary or make release directories writable
+to let the runtime download it.
+
+The same preflight must exercise an in-memory synthetic attachment
+encryption/decryption round trip through the candidate's actual package
+resolution, as the runtime user, with network access disabled and package
+directories read-only. This checks the lazy native loader without reading user
+media, contacting a model, or modifying Matrix crypto state. Keep these checks
+in the existing installation/preflight workflow, with candidate-bound results;
+do not introduce a second runtime dependency manager. Gateway health alone is
+not speech acceptance. Retain the validated rollback until the real encrypted
+voice-message and call tests pass.
+
+Keep negative fixtures for absent helper/binding files and mismatched artifact
+versions or checksums alongside this preflight. They must reject the candidate
+without changing a live release. A probe that succeeds only after downloading
+a dependency, writing into a package, or resolving the previous release is not
+a valid acceptance result.
+
 A release is not accepted until a real encrypted Element X call proves
 bidirectional audio, Barge-in, teardown, and rejection of a third participant.
 For the paced reversible-gate implementation, additionally verify false
