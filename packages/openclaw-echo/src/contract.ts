@@ -257,7 +257,12 @@ export function readEchoBindings(config: unknown): Map<string, EchoBinding> {
 }
 
 function acceptsSourceDevice(action: EchoAction): boolean {
-  return action.startsWith("alarm_") || action.startsWith("timer_");
+  return (
+    action.startsWith("alarm_") ||
+    action.startsWith("timer_") ||
+    action === "audio_status" ||
+    action === "audio_volume_set"
+  );
 }
 
 function schemaForAction(action: EchoAction) {

@@ -43,13 +43,13 @@ const tools = {
     name: "echo_status",
     label: "Echo status",
     description:
-      "Read an assigned Echo's status, inventory, privacy, local alarms and timers, audio, Bluetooth, radio, weather or Show notifications. Use a device ID from device_inventory. Alarms and timers can default to the verified source Echo.",
+      "Read an assigned Echo's status, inventory, privacy, local alarms and timers, audio, Bluetooth, radio, weather or Show notifications. Use a device ID from device_inventory. Alarms, timers and audio status can default to the verified source Echo.",
   },
   control: {
     name: "echo_control",
     label: "Echo control",
     description:
-      "Control assigned Echo devices. Show a text card or play an already accessible audio, picture or video artifact by ID. Read device status before choosing an alarm, timer, station or Bluetooth output. Alarm times use the Echo's time zone. Alarms and timers can default to the verified source Echo.",
+      "Control assigned Echo devices. Show a text card or play an already accessible audio, picture or video artifact by ID. Read device status before choosing an alarm, timer, station or Bluetooth output. Alarm times use the Echo's time zone. Alarms, timers and speaker volume can default to the verified source Echo. For a relative volume change, read that Echo's audio status before setting the new step.",
   },
   observe: {
     name: "echo_capture",

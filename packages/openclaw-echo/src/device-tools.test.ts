@@ -267,6 +267,33 @@ describe("managed Echo node tools", () => {
     expect(f.rpc).toHaveBeenCalledTimes(2);
   });
 
+  it("reads and sets speaker volume on the verified source unless another Echo is named", async () => {
+    const f = fixture();
+    f.allowed.push("echo.audio.status.v1", "echo.audio.volume.set.v1");
+    const source = { isPrivateSourceDevice: (id: string) => id === secondPairedId };
+    const control = f.tool("echo_control", source)!;
+    const change = { action: "audio_volume_set", step: 12 };
+    const status = await f.tool("echo_status", source)!.execute("status", { action: "audio_status" });
+    expect(status.details).toMatchObject({ ok: true, device: secondDeviceId });
+    expect((await control.execute("local", change)).details).toMatchObject({
+      ok: true,
+      device: secondDeviceId,
+    });
+    expect((await control.execute("explicit", { ...change, device: deviceId })).details).toMatchObject({
+      ok: true,
+      device: deviceId,
+    });
+    const noSource = f.tool("echo_control")!;
+    expect((await noSource.execute("unknown", change)).details).toMatchObject({
+      code: "DEVICE_REQUIRED",
+    });
+    expect(f.rpc.mock.calls.map(([request]) => [request.nodeId, request.command, request.params])).toEqual([
+      [secondPairedId, "echo.audio.status.v1", {}],
+      [secondPairedId, "echo.audio.volume.set.v1", { step: 12 }],
+      [pairedId, "echo.audio.volume.set.v1", { step: 12 }],
+    ]);
+  });
+
   it("denies the raw node.invoke path even for a connected, declared device", async () => {
     const f = fixture();
     await expect(
