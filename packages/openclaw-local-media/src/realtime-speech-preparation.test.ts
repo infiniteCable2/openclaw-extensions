@@ -37,6 +37,7 @@ describe("realtime speech readiness", () => {
           close: vi.fn(),
           send: (audio) => pending.push(Buffer.from(audio)),
           drain: () => (pending.length ? drained : Promise.resolve()),
+          beginOpeningAudio: vi.fn(),
           discardPartialInput: vi.fn(),
         };
       });
@@ -85,6 +86,7 @@ describe("realtime speech readiness", () => {
       close,
       send: vi.fn(),
       drain: vi.fn().mockResolvedValue(undefined),
+      beginOpeningAudio: vi.fn(),
       discardPartialInput: vi.fn(),
     });
     const provider = buildLocalRealtimeTranscriptionProvider(
@@ -111,6 +113,7 @@ describe("realtime speech readiness", () => {
       close,
       send: vi.fn(),
       drain: vi.fn().mockResolvedValue(undefined),
+      beginOpeningAudio: vi.fn(),
       discardPartialInput: vi.fn(),
     });
     const provider = buildLocalRealtimeTranscriptionProvider(
@@ -136,6 +139,7 @@ describe("realtime speech readiness", () => {
           originalPeak: Math.abs(audio.readInt16LE(0)) / 32768,
         }),
       drain: vi.fn().mockResolvedValue(undefined),
+      beginOpeningAudio: vi.fn(),
       discardPartialInput: vi.fn(),
     }));
     const fetchMock = vi
@@ -207,6 +211,7 @@ describe("realtime speech readiness", () => {
       close: vi.fn(),
       send,
       drain: vi.fn().mockResolvedValue(undefined),
+      beginOpeningAudio: vi.fn(),
       discardPartialInput: vi.fn(),
     });
     const provider = buildLocalRealtimeTranscriptionProvider(vi.fn());
@@ -231,6 +236,7 @@ describe("realtime speech readiness", () => {
           originalPeak: 1,
         }),
       drain: vi.fn().mockResolvedValue(undefined),
+      beginOpeningAudio: vi.fn(),
       discardPartialInput: vi.fn(),
     }));
     const info = vi.fn();
@@ -269,6 +275,7 @@ describe("realtime speech readiness", () => {
           originalPeak: Math.abs(audio.readInt16LE(0)) / 32768,
         }),
       drain: vi.fn().mockResolvedValue(undefined),
+      beginOpeningAudio: vi.fn(),
       discardPartialInput: vi.fn(),
     }));
     const onSpeechStart = vi.fn();
@@ -315,6 +322,7 @@ describe("realtime speech readiness", () => {
           originalPeak: Math.abs(audio.readInt16LE(0)) / 32768,
         }),
       drain: vi.fn().mockResolvedValue(undefined),
+      beginOpeningAudio: vi.fn(),
       discardPartialInput: vi.fn(),
     }));
     const event = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;

@@ -44,6 +44,7 @@ function replayWorker(evidence: ReplayFrame[]) {
     },
     close() {},
     drain: vi.fn().mockResolvedValue(undefined),
+    beginOpeningAudio: vi.fn(),
     discardPartialInput() {
       pending = Buffer.alloc(0);
     },
