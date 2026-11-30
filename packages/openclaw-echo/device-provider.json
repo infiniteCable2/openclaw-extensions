@@ -55,6 +55,7 @@
       ],
       "control": [
         "echo.audio.volume.set.v1",
+        "echo.audio.play.v1",
         "echo.audio.pause.v1",
         "echo.audio.resume.v1",
         "echo.audio.stop.v1",
@@ -97,16 +98,28 @@
         "echo.display.radar.v1",
         "echo.display.calendar.v1",
         "echo.display.notify.v1",
-        "echo.display.notify.dismiss.v1"
+        "echo.display.notify.dismiss.v1",
+        "echo.display.picture.show.v1",
+        "echo.display.picture.dismiss.v1",
+        "echo.display.content.show.v1",
+        "echo.display.content.dismiss.v1",
+        "echo.display.video.play.v1",
+        "echo.display.video.stop.v1",
+        "echo.display.video.pause.v1",
+        "echo.display.video.resume.v1"
       ],
       "status": [
-        "echo.display.notify.status.v1"
+        "echo.display.notify.status.v1",
+        "echo.display.picture.status.v1",
+        "echo.display.content.status.v1",
+        "echo.display.video.status.v1"
       ]
     },
     "capture": {
       "observe": [
         "echo.capture.photo.v1",
-        "echo.capture.audio.v1"
+        "echo.capture.audio.v1",
+        "echo.capture.video.v1"
       ]
     }
   },

@@ -141,7 +141,11 @@ describe("effective device inventory", () => {
       expect.objectContaining({
         id: "capture",
         available: false,
-        supportedCommands: ["echo.capture.photo.v1", "echo.capture.audio.v1"],
+        supportedCommands: [
+          "echo.capture.photo.v1",
+          "echo.capture.audio.v1",
+          "echo.capture.video.v1",
+        ],
       }),
     );
     expect(projectInventoryDevice(params)).not.toHaveProperty("capabilityDiagnostics");

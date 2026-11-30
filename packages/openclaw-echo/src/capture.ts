@@ -7,6 +7,8 @@ const waveHeaderBytes = 44;
 const waveBytesPerSecond = 32_000;
 const mediaDirectory = "echo-capture";
 
+export type EchoCaptureFile = { bytes: Buffer; mime: string; limit: number; filename: string };
+
 const saveWithCommitGuard: (
   bytes: Buffer,
   mime: string,
@@ -92,7 +94,7 @@ function isWave(bytes: Buffer) {
 export async function saveEchoCapture(
   api: OpenClawPluginApi,
   device: string,
-  capture: ReturnType<typeof decodeEchoCapture>,
+  capture: EchoCaptureFile,
   isCurrent: () => boolean,
 ) {
   const media = api.runtime.channel.media;

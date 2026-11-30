@@ -13,6 +13,7 @@ import type {
 } from "openclaw/plugin-sdk/plugin-entry";
 import { jsonResult } from "openclaw/plugin-sdk/tool-results";
 import { decodeEchoCapture, saveEchoCapture } from "./capture.js";
+import { decodeEchoVideo, encodeEchoVideo } from "./video-capture.js";
 import {
   captureCommands,
   echoCommands,
@@ -48,20 +49,20 @@ const tools = {
     name: "echo_control",
     label: "Echo control",
     description:
-      "Control local alarms, timers, audio transport, Bluetooth, radio and built-in Show views or plain-text notifications. Use a device ID from device_inventory. Alarms and timers can default to the verified source Echo. Read status before selecting an existing alarm, timer, radio station or Bluetooth output. Pairing a phone and choosing an audio output are separate. Alarm times use the Echo's time zone.",
+      "Control assigned Echo devices. Show a text card or play an already accessible audio, picture or video artifact by ID. Read device status before choosing an alarm, timer, station or Bluetooth output. Alarm times use the Echo's time zone. Alarms and timers can default to the verified source Echo.",
   },
   observe: {
     name: "echo_capture",
     label: "Echo capture",
     description:
-      "Capture one photo or a short microphone recording from an assigned Echo only on explicit request. Camera and microphone need separate device-side enablement. Returns a private file for this request; share it only when asked.",
+      "Capture a photo, microphone recording or short video from an assigned Echo only on explicit request. Clips are silent unless requested with audio. Returns a private file for this request; share it only when asked.",
   },
 } as const;
 
 type EchoInvocation = {
   nodeId: string;
   command: EchoCommand;
-  args: unknown;
+  args: Record<string, unknown>;
   key: string;
   timeoutMs: number;
   isCurrent: () => boolean;
@@ -109,8 +110,33 @@ export function registerEchoTools(api: OpenClawPluginApi) {
       );
     }
     invocation.used = true;
+    const { artifactId, ...params } = invocation.args;
+    if (typeof artifactId === "string") {
+      // The policy context binds this lookup to the authoritative requester and
+      // the exact selected node. The agent never supplies a path or a ticket.
+      if (typeof ctx.createArtifactDownload !== "function") {
+        return deny("UNAVAILABLE", "Device-bound artifact playback is unavailable on this Gateway.");
+      }
+      const grant = await ctx.createArtifactDownload({
+        artifactId,
+        isCurrent: invocation.isCurrent,
+      });
+      if (!invocation.isCurrent()) {
+        return deny("NOT_AUTHORIZED", "The Echo permission changed before media delivery.");
+      }
+      const type =
+        invocation.command === "echo.audio.play.v1"
+          ? "audio/"
+          : invocation.command === "echo.display.video.play.v1"
+            ? "video/mp4"
+            : "image/";
+      if (type === "video/mp4" ? grant.mimeType !== type : !grant.mimeType?.startsWith(type)) {
+        return deny("INVALID_REQUEST", "The artifact format is unavailable for this Echo operation.");
+      }
+      params[invocation.command === "echo.display.content.show.v1" ? "pictureUrl" : "url"] = grant.path;
+    }
     return await ctx.invokeNode({
-      params: invocation.args,
+      params,
       timeoutMs: invocation.timeoutMs,
       idempotencyKey: invocation.key,
     });
@@ -169,7 +195,12 @@ export function registerEchoTools(api: OpenClawPluginApi) {
                 return jsonResult(deny("INVALID_REQUEST", "Invalid Echo device request."));
               }
               const command = operations[action.action].command;
-              const requestTimeout = permission === "observe" ? 15_000 : timeoutMs;
+              const requestTimeout =
+                permission === "observe"
+                  ? 15_000
+                  : typeof action.args.artifactId === "string"
+                    ? 28_000
+                    : timeoutMs;
               const authorize = (deviceId: string) => {
                 const binding = authorizeEchoCommand(api, context, deviceId, permission, command);
                 if (action.device === undefined && !context.isPrivateSourceDevice?.(binding.nodeId)) {
@@ -221,7 +252,7 @@ export function registerEchoTools(api: OpenClawPluginApi) {
                     api.runtime.nodes.invoke({
                       nodeId: selected.nodeId,
                       command,
-                      params: action.args,
+                      params: typeof action.args.artifactId === "string" ? {} : action.args,
                       idempotencyKey: key,
                       sessionKey: context.sessionKey,
                       timeoutMs: requestTimeout,
@@ -234,6 +265,15 @@ export function registerEchoTools(api: OpenClawPluginApi) {
                   );
                 }
                 const payload = echoPayload(result);
+                if (action.action === "capture_video") {
+                  const clip = decodeEchoVideo(
+                    payload,
+                    Number(action.args.durationSeconds ?? 5),
+                    action.args.withAudio === true,
+                  );
+                  const file = await encodeEchoVideo(clip, isCurrent, signal);
+                  return await saveEchoCapture(api, selected.id, file, isCurrent);
+                }
                 if (action.action === "capture_audio" || action.action === "capture_photo") {
                   return await saveEchoCapture(
                     api,

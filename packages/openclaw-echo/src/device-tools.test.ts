@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 import { decodeEchoCapture } from "./capture.js";
 import { echoCommands, parseEchoAction } from "./contract.js";
 import { registerEchoTools, type EchoToolContext as ToolContext } from "./device-tools.js";
+import { decodeEchoVideo } from "./video-capture.js";
 
 const mocks = vi.hoisted(() => ({ saveMedia: vi.fn() }));
 vi.mock("openclaw/plugin-sdk/media-store", () => ({ saveMediaBuffer: mocks.saveMedia }));
@@ -81,6 +82,11 @@ function fixture() {
     payload: { id: "fixture-alarm" },
   }));
   const deleteMedia = vi.fn(async () => {});
+  const createArtifactDownload = vi.fn(async () => ({
+    path: "/api/artifacts/download/fixture-node/fixture-ticket",
+    expiresAt: "2030-06-02T00:01:00Z",
+    mimeType: "image/png",
+  }));
   const policies: OpenClawPluginNodeInvokePolicy[] = [];
   let family = "echo";
   const rpc = vi.fn(
@@ -96,6 +102,7 @@ function fixture() {
         config: {},
         node: { nodeId: request.nodeId, deviceFamily: family },
         invokeNode: nativeInvoke,
+        createArtifactDownload,
       });
       if (!result.ok) throw new Error(result.code);
       return result;
@@ -128,6 +135,7 @@ function fixture() {
     permissions,
     nativeInvoke,
     deleteMedia,
+    createArtifactDownload,
     rpc,
     policies,
     policy: policies[0],
@@ -150,9 +158,81 @@ describe("managed Echo node tools", () => {
     expect(policies.flatMap((entry) => entry.commands).toSorted()).toEqual(echoCommands.toSorted());
     expect(policies[1]).toMatchObject({
       dangerous: true,
-      commands: ["echo.capture.photo.v1", "echo.capture.audio.v1"],
+      commands: ["echo.capture.photo.v1", "echo.capture.audio.v1", "echo.capture.video.v1"],
     });
     expect(policies[1].defaultPlatforms).toBeUndefined();
+  });
+
+  it("uses only a target-bound artifact ticket to display a file", async () => {
+    const f = fixture();
+    f.allowed.push("echo.display.content.show.v1");
+    const tool = f.tool("echo_control")!;
+    const params = { device: deviceId, action: "display_content", artifactId: "fixture-artifact", text: "A note" };
+    expect(parseEchoAction({ ...params, pictureUrl: "https://external.invalid/picture" })).toBeUndefined();
+    await expect(tool.execute("display", params)).resolves.toMatchObject({ details: { ok: true } });
+    expect(f.createArtifactDownload).toHaveBeenCalledWith({
+      artifactId: "fixture-artifact", isCurrent: expect.any(Function),
+    });
+    expect(f.nativeInvoke).toHaveBeenCalledWith(expect.objectContaining({
+      params: { text: "A note", pictureUrl: "/api/artifacts/download/fixture-node/fixture-ticket" },
+      timeoutMs: 28000,
+    }));
+  });
+
+  it("stops artifact playback when authorization changes before dispatch", async () => {
+    const f = fixture();
+    const command = "echo.audio.play.v1";
+    f.allowed.push(command);
+    f.createArtifactDownload.mockImplementationOnce(async () => {
+      f.allowed.splice(f.allowed.indexOf(command), 1);
+      return {
+        path: "/api/artifacts/download/fixture-node/fixture-ticket",
+        expiresAt: "2030-06-02T00:01:00Z",
+        mimeType: "audio/wav",
+      };
+    });
+    await expect(
+      f.tool("echo_control")!.execute("play", {
+        device: deviceId,
+        action: "audio_play",
+        artifactId: "fixture-artifact",
+      }),
+    ).resolves.toMatchObject({ details: { ok: false } });
+    expect(f.createArtifactDownload).toHaveBeenCalledOnce();
+    expect(f.nativeInvoke).not.toHaveBeenCalled();
+  });
+
+  it("passes long content cards through to the Show with paragraphs intact", async () => {
+    const f = fixture();
+    f.allowed.push("echo.display.content.show.v1");
+    const title = "A longer title for saved notes on the kitchen display";
+    const text = "One line of notes with a smile 🙂.\n\n".repeat(20);
+    const params = { device: deviceId, action: "display_content", title, text, seconds: 90 };
+    await expect(f.tool("echo_control")!.execute("display", params)).resolves.toMatchObject({
+      details: { ok: true },
+    });
+    expect(f.nativeInvoke).toHaveBeenCalledWith(expect.objectContaining({
+      params: { title, text, seconds: 90 },
+    }));
+    expect(parseEchoAction({ ...params, text: "ä".repeat(4097) })).toBeUndefined();
+    expect(parseEchoAction({ ...params, text: "bad\u0000character" })).toBeUndefined();
+    expect(parseEchoAction({ ...params, action: "display_notify" })).toBeUndefined();
+  });
+
+  it("only sends typed, explicitly assigned presentation settings to the paired device", async () => {
+    const f = fixture();
+    f.allowed.push("echo.setting.screen_auto_brightness.set.v1");
+    const tool = f.tool("echo_control")!;
+    const params = { device: deviceId, action: "setting_screen_auto_brightness_set", value: false };
+    await expect(tool.execute("brightness", params)).resolves.toMatchObject({ details: { ok: true } });
+    expect(f.rpc).toHaveBeenCalledWith(expect.objectContaining({
+      nodeId: pairedId, command: "echo.setting.screen_auto_brightness.set.v1", params: { value: false },
+    }));
+    expect(parseEchoAction({ ...params, value: "false" })).toBeUndefined();
+    expect(parseEchoAction({ ...params, action: "setting_camera_capture_set" })).toBeUndefined();
+    await expect(tool.execute("unassigned", { ...params, action: "setting_slideshow_shuffle_set" }))
+      .resolves.toMatchObject({ details: { ok: false } });
+    expect(f.rpc).toHaveBeenCalledTimes(1);
   });
 
   it("uses the known paired node and only the exact private tool arguments", async () => {
@@ -334,6 +414,20 @@ describe("managed Echo node tools", () => {
     expect(() =>
       decodeEchoCapture("capture_audio", { ...capture, dataBase64: bytes.toString("base64") }, 1),
     ).toThrow("Invalid Echo capture bytes");
+  });
+
+  it("bounds each video clip and refuses audio that was not requested", () => {
+    const jpeg = Buffer.from([255, 216, 255, 192, 0, 11, 8, 0, 16, 0, 16, 1, 1, 17, 0, 255, 217]);
+    const frames = Array<string>(5).fill(jpeg.toString("base64"));
+    expect(decodeEchoVideo({ jpegFrames: frames }, 1, false)).toEqual({
+      frames: Array<Buffer>(5).fill(jpeg),
+      audio: undefined,
+      seconds: 1,
+    });
+    expect(() => decodeEchoVideo({ jpegFrames: frames }, 6, false)).toThrow("Invalid Echo video result");
+    expect(() => decodeEchoVideo({ jpegFrames: frames, audioWav: "a" }, 1, false)).toThrow(
+      "Unexpected audio in a silent clip",
+    );
   });
 
   it("rejects a revoked command or an unrelated paired device family", async () => {
