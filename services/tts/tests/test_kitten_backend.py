@@ -275,10 +275,11 @@ def test_each_external_unit_preserves_model_silence_and_samples_without_a_second
         np.zeros(480, dtype=np.float32),
     ])
     client.generate = lambda text, **kwargs: calls.append((text, kwargs)) or waveform
-    text = "[joyful] Hallo <laugh> Welt." if expressive else "Hallo."
+    text = "[joyful] **Hallo** <laugh> Welt." if expressive else "* **Hallo**."
     render = backend.synthesize_expressive_segments if expressive else backend.synthesize_segments
     audio = list(render([text], voice_id="voice_a"))
     assert len(calls) == 1
+    assert calls[0][0] == ("[joyful] Hallo <laugh> Welt." if expressive else "Hallo.")
     assert calls[0][1]["advanced"]["chunk_chars"] == 0
     assert calls[0][1]["advanced"]["chunk_min_chars"] == 0
     assert "speed" not in calls[0][1]

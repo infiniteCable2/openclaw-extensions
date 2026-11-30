@@ -11,6 +11,7 @@ _EMOJI = regex.compile(
     r"\p{Emoji_Modifier}|\u20e3"
 )
 _ORPHAN_CONTROLS = regex.compile(r"\A[\u200d\ufe0e\ufe0f\U000e0020-\U000e007f]+\Z")
+_ASTERISKS_BEFORE_PUNCTUATION = regex.compile(r"\*+(?=[.,!?;:…](?![\p{L}\p{N}]))")
 _EMOTION = regex.compile(r"\[(?:" + "|".join(KITTEN_EMOTIONS) + r")\]")
 _CONTENT = regex.compile(r"[\p{L}\p{N}\p{S}]")
 
@@ -21,14 +22,15 @@ def prepare_kitten_text(text: str) -> str:
         # These are ordinary textual symbols unless explicitly emoji-presented.
         if cluster in {"©", "®", "™"}:
             return cluster
-        if _EMOJI.search(cluster) or _ORPHAN_CONTROLS.fullmatch(cluster):
+        if cluster.startswith(("*", "_")) or _EMOJI.search(cluster) or _ORPHAN_CONTROLS.fullmatch(cluster):
             # A separator prevents word concatenation and creation of new tags.
             return " "
         return cluster
 
-    cleaned = _GRAPHEME.sub(replace, text)
+    cleaned = _GRAPHEME.sub(replace, _ASTERISKS_BEFORE_PUNCTUATION.sub("", text))
     if cleaned == text:
         return text
     cleaned = regex.sub(r"[ \t]+", " ", cleaned).strip()
+    cleaned = regex.sub(r"(?m)^ +", "", cleaned)
     # Emotion labels alone are not speech. Vocal-event tags remain renderable.
     return cleaned if _CONTENT.search(_EMOTION.sub("", cleaned)) else ""

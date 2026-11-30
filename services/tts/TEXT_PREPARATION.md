@@ -4,6 +4,9 @@ The Kitten backend removes Unicode emoji grapheme clusters immediately before
 model synthesis, for both plain and expressive requests. This includes joined
 families/professions, skin tones, flags and keycap sequences. Removal inserts a
 separator, so adjacent words or control fragments cannot concatenate.
+It also removes ASCII asterisks and replaces underscores with word
+separators. Closing asterisks next to punctuation leave the punctuation
+attached to the word.
 
 Visible text, expression-plan offsets, service segmentation, joining pauses and
 other TTS backends remain unchanged. Ordinary Unicode writing, numbers, currency
