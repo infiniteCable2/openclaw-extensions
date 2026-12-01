@@ -99,7 +99,15 @@ def test_request_aware_backend_uses_work_and_reports_worker_loss() -> None:
     backend = RequestBackend()
     client = create_app(backend, FakeEncoder()).test_client()
     assert client.get("/ready").status_code == 200
-    response = client.post("/v1/audio/speech", json={"input": "Hallo", "model": "chatterbox"})
+    response = client.post(
+        "/v1/audio/speech",
+        json={
+            "input": "Hallo",
+            "model": backend.model_id,
+            "voice": backend.default_voice,
+            "response_format": "opus",
+        },
+    )
     assert response.status_code == 200
     assert backend.calls == [("Hallo", backend.default_voice)]
     backend.alive = False
