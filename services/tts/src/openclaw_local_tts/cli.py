@@ -20,12 +20,13 @@ def _voice_reference(value: str) -> tuple[str, Path]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="OpenClaw local CUDA TTS service")
+    parser = argparse.ArgumentParser(description="OpenClaw local GPU TTS service")
     parser.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1", "::1"])
     parser.add_argument("--port", type=int, default=8020)
     parser.add_argument("--model-path", type=Path, required=True)
-    parser.add_argument("--backend", choices=["chatterbox", "kitten2"], default="chatterbox")
+    parser.add_argument("--backend", choices=["chatterbox", "kitten2", "zonos3"], default="chatterbox")
     parser.add_argument("--model-id")
+    parser.add_argument("--zonos-server", type=Path)
     parser.add_argument("--kitten-weights", choices=["packed", "emb4"])
     parser.add_argument("--kitten-cache-dir", type=Path)
     parser.add_argument("--kitten-compile", action="store_true",
@@ -50,6 +51,8 @@ def main() -> None:
     args = build_parser().parse_args()
     if not 1 <= args.port <= 65535:
         raise SystemExit("port is outside its allowed range")
+    if args.backend != "zonos3" and args.zonos_server is not None:
+        raise SystemExit("ZONOS server argument requires the ZONOS backend")
     speech_profile = load_speech_profile(args.speech_profile) if args.speech_profile else None
     if args.voice_catalog:
         if args.voice_reference or args.default_voice:
@@ -81,6 +84,19 @@ def main() -> None:
             model_path=args.model_path, cache_dir=args.kitten_cache_dir, catalog=catalog,
             model_id=args.model_id or "kitten-tts-2", weights=args.kitten_weights or "packed",
             compile_model=args.kitten_compile,
+        )
+    elif args.backend == "zonos3":
+        if args.kitten_weights is not None or args.kitten_cache_dir is not None or args.kitten_compile:
+            raise SystemExit("Kitten arguments cannot be applied to ZONOS")
+        if args.chatterbox_source or args.perth_source or args.s3tokenizer_source:
+            raise SystemExit("Chatterbox source arguments cannot be applied to ZONOS")
+        if args.zonos_server is None or not args.voice_catalog:
+            raise SystemExit("ZONOS requires a native server binary and a voice catalog")
+        from .zonos_backend import ZonosBackend
+
+        backend = ZonosBackend(
+            binary=args.zonos_server, model_path=args.model_path, catalog=catalog,
+            language=args.language, model_id=args.model_id or "zonos3-mini",
         )
     else:
         if args.kitten_weights is not None or args.kitten_cache_dir is not None or args.kitten_compile:

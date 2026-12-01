@@ -8,6 +8,7 @@ import {
 } from "./speech-expression.js";
 
 const DEFAULT_TIMEOUT_MS = 300_000;
+const ZONOS3_MINI_MODEL_ID = "zonos3-mini";
 const MAX_AUDIO_RESPONSE_BYTES = 64 * 1024 * 1024;
 const MAX_VOICE_CATALOG_BYTES = 64 * 1024;
 const VOICE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
@@ -482,7 +483,7 @@ export function buildLocalMediaSpeechProvider(): LocalMediaSpeechProvider {
     autoSelectOrder: 10,
     defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
     defaultModel: DEFAULT_TTS_MODEL,
-    models: [DEFAULT_TTS_MODEL, KITTEN_TTS2_MODEL_ID],
+    models: [DEFAULT_TTS_MODEL, KITTEN_TTS2_MODEL_ID, ZONOS3_MINI_MODEL_ID],
     voices: [DEFAULT_TTS_VOICE],
     resolveConfig: ({ rawConfig }) => resolveProviderConfig(rawConfig),
     prepareSynthesis: ({ providerConfig, providerOverrides, personaProviderConfig }) => {

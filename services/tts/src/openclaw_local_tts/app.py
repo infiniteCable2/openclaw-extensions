@@ -141,14 +141,18 @@ def create_app(
 
     def render_segments(segments, *, voice: str, work: RequestWork, expressive: bool) -> Iterator[RenderedPcm]:
         work.checkpoint()
-        synthesize = backend.synthesize_expressive_segments if expressive else backend.synthesize_segments
         rendered = None
         total_bytes = 0
         try:
             # Built-in backends are lazy generators, but the backend contract also
             # permits eager iterator factories or __iter__ initialization.
             with state.compute(work):
-                rendered = synthesize((segment.text for segment in segments), voice_id=voice)
+                texts = (segment.text for segment in segments)
+                if callable(synthesize_request := getattr(backend, "synthesize_request_segments", None)):
+                    rendered = synthesize_request(texts, voice_id=voice, expressive=expressive, work=work)
+                else:
+                    synthesize = backend.synthesize_expressive_segments if expressive else backend.synthesize_segments
+                    rendered = synthesize(texts, voice_id=voice)
                 iterator = iter(rendered)
             while True:
                 work.checkpoint()
@@ -181,9 +185,11 @@ def create_app(
 
     def readiness() -> dict[str, object]:
         active, queued = state.snapshot()
+        probe = getattr(backend, "is_ready", None)
+        available = not callable(probe) or probe()
         return {
-            "ready": True,
-            "state": "busy" if active else "ready",
+            "ready": available,
+            "state": ("busy" if active else "ready") if available else "unavailable",
             "model": backend.model_id,
             "generation": generation,
             "requestedBackend": backend.requested_backend,
@@ -209,8 +215,9 @@ def create_app(
         return jsonify(live=True)
 
     @app.get("/ready")
-    def ready() -> Response:
-        return jsonify(readiness())
+    def ready() -> tuple[Response, int]:
+        status = readiness()
+        return jsonify(status), 200 if status["ready"] else 503
 
     @app.get("/status")
     def status() -> Response:

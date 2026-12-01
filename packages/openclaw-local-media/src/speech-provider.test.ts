@@ -78,6 +78,12 @@ async function admitExpression(
 }
 
 describe("local media speech provider", () => {
+  it("advertises Zonos3 Mini as an optional model", () => {
+    const provider = buildLocalMediaSpeechProvider();
+    expect(provider.models).toContain("zonos3-mini");
+    expect(provider.defaultModel).toBe("chatterbox");
+  });
+
   it.each([
     { phase: "queued", owner: "caller" },
     { phase: "running", owner: "caller" },

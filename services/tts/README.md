@@ -1,13 +1,15 @@
 # OpenClaw local TTS service
 
 Standalone OpenAI-compatible text-to-speech worker for the native `local-media`
-provider. The production backend is Chatterbox Multilingual v3 on CUDA with a
-service-owned catalog of explicitly configured reference voices.
+provider. The worker supports Chatterbox Multilingual v3 and KittenTTS 2 on CUDA
+and uses a service-owned catalog of explicitly configured reference voices.
 
-An optional KittenTTS 2 CUDA backend and speech-only structured expression
-contract are prepared; they are not production-selected. Read
-[KITTEN_TTS2.md](KITTEN_TTS2.md) for licensing/provisioning gates, limitations,
-remaining per-channel OpenClaw integration and the required resource comparison.
+Read [KITTEN_TTS2.md](KITTEN_TTS2.md) for KittenTTS 2 provisioning and expression
+controls. Zonos3 Mini is also available on compatible NVIDIA Vulkan systems.
+Select it with `--backend zonos3`, supply the absolute path to the native
+binary with `--zonos-server`, and configure the local model bundle and voice
+catalog with `--model-path` and `--voice-catalog`. The OpenClaw provider model
+ID is `zonos3-mini` by default for this backend.
 
 The process loads the model before opening its HTTP listener. It has no CPU,
 cloud, alternate-model, or network-download fallback. A fixed absolute ffmpeg
@@ -48,6 +50,14 @@ uses a bit-exact process-free path. Rendered and encoded audio are bounded.
 Closing an unstarted streaming response releases its reserved admission too.
 See `contracts/local-media-v1` for the additive request lifecycle contract,
 pre-arrival cancellation, bounded ID retirement and failure semantics.
+
+## Optional system GPU tuning
+
+The external `gpu-unlock` project reports higher FP16, BF16 and TF32 tensor
+throughput with FP32 accumulation on supported Linux GeForce GPUs. Expected
+speech latency gains depend on the backend, precision and workload. The speech
+service has no dependency on this system modification.
+[Supported GPUs and benchmarks](https://github.com/Zagitta/gpu-unlock#supported-gpus)
 
 ## Development
 

@@ -80,6 +80,34 @@ def test_liveness_and_readiness_are_content_free(service) -> None:
     }
 
 
+def test_request_aware_backend_uses_work_and_reports_worker_loss() -> None:
+    class RequestBackend(FakeBackend):
+        alive = True
+
+        def is_ready(self) -> bool:
+            return self.alive
+
+        def synthesize_segments(self, texts, *, voice_id):
+            pytest.fail("The request-aware backend must receive its request lifetime")
+
+        def synthesize_request_segments(self, texts, *, voice_id, expressive, work):
+            assert expressive is False
+            for text in texts:
+                work.checkpoint()
+                yield self.synthesize(text, voice_id=voice_id)
+
+    backend = RequestBackend()
+    client = create_app(backend, FakeEncoder()).test_client()
+    assert client.get("/ready").status_code == 200
+    response = client.post("/v1/audio/speech", json={"input": "Hallo", "model": "chatterbox"})
+    assert response.status_code == 200
+    assert backend.calls == [("Hallo", backend.default_voice)]
+    backend.alive = False
+    unavailable = client.get("/ready")
+    assert unavailable.status_code == 503
+    assert unavailable.get_json()["state"] == "unavailable"
+
+
 def test_voice_note_uses_selected_voice_without_reloading_model(service) -> None:
     client, backend, encoder = service
     first = client.post(
