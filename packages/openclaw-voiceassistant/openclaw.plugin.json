@@ -2,6 +2,7 @@
   "id": "voiceassistant",
   "name": "Voiceassistant",
   "description": "Bind a paired audio-only Pi node to an OpenClaw agent and the shared Meeting engine.",
+  "contracts": { "tools": ["voiceassistant_device"] },
   "activation": { "onStartup": false, "onConfigPaths": ["plugins.entries.voiceassistant.config"] },
   "configSchema": {
     "type": "object",

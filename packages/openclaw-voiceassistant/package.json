@@ -1,6 +1,6 @@
 {
   "name": "@infinitecable2/openclaw-voiceassistant",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Paired Pi voiceassistant transport for OpenClaw's shared Meeting engine",
   "type": "module",
